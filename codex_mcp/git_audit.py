@@ -18,6 +18,7 @@ def _run_git(cwd: str, args: list[str], timeout_sec: float = 10.0) -> subprocess
     try:
         return subprocess.run(
             ["git", "-C", cwd, *args],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
