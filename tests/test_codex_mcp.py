@@ -523,6 +523,7 @@ class TestMcpFramingAndApps(unittest.TestCase):
                 "codex_start_task",
                 "codex_task_status",
                 "codex_cancel_task",
+                "codex_handoff_queue",
                 "codex_manage_threads",
                 "codex_open_monitor",
                 "codex_open_status",

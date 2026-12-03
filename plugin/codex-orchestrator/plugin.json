@@ -1,0 +1,13 @@
+{
+  "name": "codex-orchestrator",
+  "displayName": "Codex Orchestrator",
+  "version": "1.0.0",
+  "description": "Delegate coding, review, and multi-subagent tasks to local Codex via CodexMCP with automatic callback wakeup and chronological FIFO handoff queuing.",
+  "logo": "assets/logo.svg",
+  "author": "Altmight",
+  "suggestedPrompts": [
+    "将任务交给 Codex 异步执行，完成回调按时间排队并唤醒当前会话。",
+    "请 Codex 以只读方式二审本次改动，并汇报发现。",
+    "查看 Handoff 队列中的待领取、已领取和活跃任务。"
+  ]
+}

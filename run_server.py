@@ -144,6 +144,9 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "thread_id": {"type": "string"},
                 "timeout_sec": {"type": "number", "minimum": 10, "maximum": 7200, "default": 1800, "description": "Idle timeout in seconds (auto-extends while Codex emits progress events)."},
+                "parent_conversation_id": {"type": "string"},
+                "agent_label": {"type": "string"},
+                "handoff_callback": {"type": "boolean", "default": True},
             },
             "required": ["prompt", "cwd"],
             "additionalProperties": False,
@@ -180,6 +183,27 @@ TOOLS: list[dict[str, Any]] = [
                 "job_id": {"type": "string", "minLength": 1},
             },
             "required": ["job_id"],
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": True,
+            "openWorldHint": False,
+        },
+    },
+    {
+        "name": "codex_handoff_queue",
+        "description": "Inspect a conversation's handoff queue, claim the earliest pending completion, acknowledge an event, or clear the queue.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["status", "next", "ack", "clear"]},
+                "parent_conversation_id": {"type": "string"},
+                "event_id": {"type": "string"},
+                "job_ids": {"type": "array", "items": {"type": "string"}},
+                "include_active": {"type": "boolean", "default": False},
+            },
+            "required": ["action"],
             "additionalProperties": False,
         },
         "annotations": {
@@ -354,6 +378,12 @@ def _format_tool_output(tool_name: str, data: dict[str, Any]) -> str:
         )
     elif tool_name in {"codex_manage_threads", "codex_app_threads"}:
         header = f"[Codex Threads Action: {data.get('action')}]"
+    elif tool_name == "codex_handoff_queue":
+        pending = data.get("pending_count", data.get("remaining_pending", 0))
+        header = (
+            f"[Codex Handoff Queue | Action: {data['action']} | Pending: {pending} | "
+            f"Active: {data['active_count']}]"
+        )
     elif tool_name in {"codex_open_monitor", "codex_open_status", "codex_get_telemetry"}:
         stats = data.get("stats") or {}
         active = data.get("active_calls") or []
@@ -447,11 +477,22 @@ def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) ->
             sandbox=args.get("sandbox", "workspace-write"),
             thread_id=args.get("thread_id"),
             timeout_sec=_optional_timeout(args, 7200),
+            parent_conversation_id=args.get("parent_conversation_id"),
+            agent_label=args.get("agent_label"),
+            handoff_callback=args.get("handoff_callback", True),
         )
     if name == "codex_task_status":
         return client.task_status(job_id=_require_str(args, "job_id"))
     if name == "codex_cancel_task":
         return client.cancel_task(job_id=_require_str(args, "job_id"))
+    if name == "codex_handoff_queue":
+        return client.handoff_queue_action(
+            action=_require_str(args, "action"),
+            parent_conversation_id=args.get("parent_conversation_id"),
+            event_id=args.get("event_id"),
+            job_ids=args.get("job_ids"),
+            include_active=args.get("include_active", False),
+        )
     if name in {"codex_manage_threads", "codex_app_threads"}:
         return client.manage_threads(
             action=_require_str(args, "action"),

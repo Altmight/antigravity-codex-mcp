@@ -1,0 +1,23 @@
+{
+  "codex-handoff-bridge": {
+    "PreToolUse": [
+      {
+        "matcher": "call_mcp_tool|.*codex_start_task.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python scripts/codex_handoff_hook.py pre-tool",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python scripts/codex_handoff_hook.py stop",
+        "timeout": 10
+      }
+    ]
+  }
+}

@@ -1,0 +1,315 @@
+"""Tests for the Antigravity plugin artifacts, queue CLI, and lifecycle hooks."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
+from importlib.util import module_from_spec, spec_from_file_location
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import threading
+import time
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+from xml.etree import ElementTree
+
+from codex_mcp.handoff_queue import HandoffQueueStore
+from codex_mcp import handoff_queue
+
+
+PLUGIN = Path(__file__).resolve().parents[1] / "plugin" / "codex-orchestrator"
+CLI = PLUGIN / "scripts" / "codex_handoff.py"
+HOOK = PLUGIN / "scripts" / "codex_handoff_hook.py"
+
+
+def _load_cli():
+    spec = spec_from_file_location("test_handoff_cli", CLI)
+    cli = module_from_spec(spec)
+    spec.loader.exec_module(cli)
+    return cli
+
+
+class TestPluginArtifacts(unittest.TestCase):
+    def test_manifest(self):
+        manifest = json.loads((PLUGIN / "plugin.json").read_text(encoding="utf-8"))
+        prompts = manifest.pop("suggestedPrompts")
+        self.assertEqual(manifest, {
+            "name": "codex-orchestrator",
+            "displayName": "Codex Orchestrator",
+            "version": "1.0.0",
+            "description": (
+                "Delegate coding, review, and multi-subagent tasks to local Codex via "
+                "CodexMCP with automatic callback wakeup and chronological FIFO handoff queuing."
+            ),
+            "logo": "assets/logo.svg",
+            "author": "Altmight",
+        })
+        self.assertIsInstance(prompts, list)
+        self.assertEqual(len(prompts), 3)
+        for prompt in prompts:
+            self.assertRegex(prompt, r"[\u4e00-\u9fff]")
+
+    def test_hook_registration(self):
+        hooks = json.loads((PLUGIN / "hooks.json").read_text(encoding="utf-8"))
+        self.assertEqual(hooks, {"codex-handoff-bridge": {
+            "PreToolUse": [{
+                "matcher": "call_mcp_tool|.*codex_start_task.*",
+                "hooks": [{"type": "command", "command": "python scripts/codex_handoff_hook.py pre-tool", "timeout": 10}],
+            }],
+            "Stop": [{"type": "command", "command": "python scripts/codex_handoff_hook.py stop", "timeout": 10}],
+        }})
+
+    def test_logo_is_svg(self):
+        logo = ElementTree.parse(PLUGIN / "assets" / "logo.svg").getroot()
+        self.assertEqual(logo.tag, "{http://www.w3.org/2000/svg}svg")
+        self.assertEqual((logo.get("width"), logo.get("height")), ("128", "128"))
+        self.assertEqual(logo.get("viewBox").split(), ["0", "0", "128", "128"])
+        self.assertGreater(len(logo), 0)
+
+
+class TestPluginHandoff(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.store = HandoffQueueStore(self.root)
+        self.env = {
+            **os.environ,
+            "CODEX_HANDOFF_DIR": str(self.root),
+            "CODEX_MCP_REPO": "",
+            "ANTIGRAVITY_CONVERSATION_ID": "",
+            "CODEX_HANDOFF_MAX_STOP_CONTINUATIONS": "10",
+        }
+
+    def _run(self, script, *args, stdin=None, exit_code=0):
+        result = subprocess.run(
+            [sys.executable, str(script), *args], input=stdin, capture_output=True,
+            encoding="utf-8", env=self.env, cwd=PLUGIN, timeout=15,
+        )
+        self.assertEqual(result.returncode, exit_code, result.stderr)
+        return result
+
+    def _cli(self, *args, exit_code=0):
+        return json.loads(self._run(CLI, *args, "--json", exit_code=exit_code).stdout)
+
+    def _hook(self, mode, payload):
+        return json.loads(self._run(HOOK, mode, stdin=json.dumps(payload)).stdout)
+
+    def _complete(self, job_id, completed_at_ns, conversation="parent"):
+        return self.store.enqueue_completion(
+            conversation, job_id=job_id, status="completed", completed_at_ns=completed_at_ns,
+        )
+
+    def test_queue_module_resolution_order(self):
+        cli = _load_cli()
+        plugin = self.root / "source" / "plugin" / "codex-orchestrator"
+        script = plugin / "scripts" / CLI.name
+        env_repo = self.root / "env repo"
+        config_repo = self.root / "configured repo"
+        candidates = [
+            script.with_name("handoff_queue.py"),
+            env_repo / "codex_mcp" / "handoff_queue.py",
+            config_repo / "codex_mcp" / "handoff_queue.py",
+            script.parents[3] / "codex_mcp" / "handoff_queue.py",
+        ]
+        for path in candidates:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(handoff_queue.__file__, path)
+        config = {"mcpServers": {"codex": {"args": [(config_repo / "run_server.py").as_posix()]}}}
+        (plugin / "mcp_config.json").write_text(json.dumps(config), encoding="utf-8")
+        with mock.patch.object(cli, "SCRIPT_PATH", script), mock.patch.dict(os.environ, {"CODEX_MCP_REPO": str(env_repo)}):
+            for path in candidates:
+                with self.subTest(path=path):
+                    cli.load_handoff_queue.cache_clear()
+                    _, queue_file_path = cli.load_handoff_queue()
+                    self.assertEqual(Path(queue_file_path.__code__.co_filename), path)
+                    path.unlink()
+
+    def test_cli_enqueue_status_next_ack_and_clear(self):
+        self.store.register_active("parent", "running")
+        late = self._cli("enqueue", "--conversation", "parent", "--status", "completed",
+                         "--job-id", "late", "--completed-at-ns", "300")
+        early = self._cli(
+            "enqueue", "--conversation", "parent", "--status", "failed", "--source", "subagent",
+            "--job-id", "early", "--thread-id", "thread", "--label", "reviewer", "--model", "test-model",
+            "--reasoning", "high", "--sandbox", "read-only", "--cwd", "workspace", "--summary", "二审",
+            "--error", "review failed", "--completed-at-ns", "100",
+        )
+        for key, value in {
+            "status": "failed", "source": "subagent", "thread_id": "thread", "agent_label": "reviewer",
+            "model": "test-model", "reasoning_effort": "high", "sandbox": "read-only", "cwd": "workspace",
+            "summary": "二审", "error": "review failed", "completed_at_ns": 100,
+        }.items():
+            self.assertEqual(early[key], value)
+        status = self._cli("status", "--conversation", "parent")
+        self.assertEqual([event["job_id"] for event in status["pending_queue"]], ["early", "late"])
+        self.assertEqual(status["active_count"], 1)
+
+        selected = self._cli("next", "--conversation", "parent", "--jobs", "other, late")
+        self.assertEqual(selected["event"]["event_id"], late["event_id"])
+        self.assertEqual(selected["event"]["state"], "delivered")
+        self.assertEqual(selected["remaining_pending"], 1)
+        ack_args = ("ack", "--conversation", "parent", "--event-id", late["event_id"])
+        self.assertTrue(self._cli(*ack_args)["acked"])
+        self.assertFalse(self._cli(*ack_args)["acked"])
+
+        self.assertEqual(self._cli("clear", "--conversation", "parent"), {"queue_removed": 1, "active_removed": 0})
+        status = self._cli("status", "--conversation", "parent")
+        self.assertEqual((status["pending_count"], status["active_count"], status["history_count"]), (0, 1, 1))
+        self.assertEqual(self._cli("clear", "--conversation", "parent", "--include-active"),
+                         {"queue_removed": 0, "active_removed": 1})
+
+    def test_wait_wakes_on_out_of_order_writes(self):
+        cli = _load_cli()
+        waiter_polling = threading.Event()
+
+        def write_completions():
+            self.assertTrue(waiter_polling.wait(5))
+            self._complete("late", 300)
+            return self._complete("early", 100)
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            writer = executor.submit(write_completions)
+
+            def poll_sleep(_seconds):
+                waiter_polling.set()
+                writer.result(timeout=5)
+
+            clock = SimpleNamespace(monotonic=time.monotonic, sleep=poll_sleep)
+            output = StringIO()
+            with mock.patch.dict(os.environ, self.env), mock.patch.object(cli, "time", clock), redirect_stdout(output):
+                exit_code = cli.main(["wait", "--conversation", "parent", "--timeout", "10", "--json"])
+            early = writer.result()
+
+        self.assertEqual(exit_code, 0)
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["event"]["event_id"], early["event_id"])
+        self.assertEqual(result["remaining_pending"], 1)
+        self.assertEqual(self._cli("next", "--conversation", "parent")["event"]["job_id"], "late")
+
+    def test_wait_immediate_result_with_default_conversations_and_explicit_directory(self):
+        self.env["ANTIGRAVITY_CONVERSATION_ID"] = "from-env"
+        self._complete("env-job", 1, "from-env")
+        self.assertEqual(self._cli("wait", "--timeout", "0")["event"]["job_id"], "env-job")
+
+        self.env["ANTIGRAVITY_CONVERSATION_ID"] = ""
+        self._complete("default-job", 1, "default")
+        self.env["CODEX_HANDOFF_DIR"] = str(self.root / "unused")
+        result = self._cli("wait", "--handoff-dir", str(self.root), "--timeout", "0")
+        self.assertEqual(result["event"]["job_id"], "default-job")
+
+    def test_wait_timeout_preserves_unmatched_event(self):
+        self._complete("other-job", 1)
+        result = self._cli("wait", "--conversation", "parent", "--jobs", "wanted",
+                           "--timeout", "0.05", "--poll-ms", "10", exit_code=124)
+        self.assertTrue(result["timed_out"])
+        self.assertEqual(self.store.status("parent")["pending_count"], 1)
+
+    def test_wait_retries_unchanged_signature_after_two_seconds(self):
+        cli = _load_cli()
+        event = {"event_id": "fallback"}
+        store = mock.Mock()
+        store.claim_next.side_effect = [{"event": None}, {"event": event}]
+        elapsed = 0
+
+        def advance(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        clock = SimpleNamespace(monotonic=lambda: elapsed, sleep=advance)
+        with mock.patch.object(cli, "time", clock):
+            result = cli._wait_for_event(store, self.root / "absent.json", "parent", None, 3, 5)
+        self.assertEqual(result["event"], event)
+        self.assertEqual(elapsed, 2)
+        self.assertEqual(store.claim_next.call_count, 2)
+
+    def test_wait_keyboard_interrupt_returns_130(self):
+        cli = _load_cli()
+        with mock.patch.object(cli, "_wait_for_event", side_effect=KeyboardInterrupt), mock.patch.dict(os.environ, self.env):
+            self.assertEqual(cli.main(["wait", "--conversation", "parent"]), 130)
+
+    def test_pre_tool_rewrites_only_missing_parent_ids(self):
+        cases = (
+            ("call_mcp_tool", {"ToolName": "codex_start_task", "Arguments": {"prompt": "review"}},
+             {"Arguments": {"prompt": "review", "parent_conversation_id": "parent"}}),
+            ("codex_start_task", {"prompt": "review", "parent_conversation_id": ""},
+             {"parent_conversation_id": "parent"}),
+            ("mcp__codex__codex_start_task", {}, {"parent_conversation_id": "parent"}),
+            ("call_mcp_tool", {"ToolName": "codex_start_task", "Arguments": {"parent_conversation_id": "original"}}, None),
+            ("codex_start_task", {"parent_conversation_id": "original"}, None),
+            ("call_mcp_tool", {"ToolName": "codex_status", "Arguments": {}}, None),
+            ("run_command", {}, None),
+        )
+        for name, args, overwrite in cases:
+            with self.subTest(name=name, args=args):
+                expected = {"decision": "allow"}
+                if overwrite is not None:
+                    expected["overwrite"] = overwrite
+                payload = {"conversationId": "parent", "toolCall": {"name": name, "args": args}}
+                self.assertEqual(self._hook("pre-tool", payload), expected)
+        self.assertEqual(self._hook("pre-tool", {"toolCall": {"name": "codex_start_task", "args": {}}}),
+                         {"decision": "allow"})
+
+    def test_stop_delivers_cards_in_completion_order_and_suggests_ack(self):
+        late = self._complete("late", 400)
+        early = self.store.enqueue_completion(
+            "parent", status="failed", job_id="early", completed_at_ns=100, thread_id="thread",
+            agent_label="reviewer", model="test-model", reasoning_effort="high", sandbox="read-only",
+            cwd="workspace", duration_ms=0, changed_files=["example.py"], diff_stat={"insertions": 1},
+            error="review failed",
+        )
+        payload = {"terminationReason": "NO_TOOL_CALL", "conversationId": "parent"}
+        for execution_num, event, remaining in ((1, early, 1), (2, late, 0)):
+            response = self._hook("stop", {**payload, "executionNum": execution_num})
+            self.assertEqual(response["decision"], "continue")
+            reason = response["reason"]
+            self.assertIn(f"event_id: {event['event_id']}", reason)
+            self.assertIn(f"remaining_pending: {remaining} | active_count: 0", reason)
+            self.assertIn(f"--event-id={event['event_id']}", reason)
+            if event == early:
+                for field, value in {
+                    "seq": 2, "status": "failed", "source": "codex_mcp", "job_id": "early",
+                    "thread_id": "thread", "agent_label": "reviewer", "model": "test-model",
+                    "reasoning_effort": "high", "sandbox": "read-only", "cwd": "workspace",
+                    "completed_at": early["completed_at"], "duration_ms": 0, "changed_files": '["example.py"]',
+                    "diff_stat": '{"insertions": 1}', "error": "review failed",
+                }.items():
+                    self.assertIn(f"{field}: {value}", reason)
+        self.assertEqual(self._hook("stop", payload), {})
+        self.assertEqual(self.store.status("parent")["delivered_count"], 2)
+
+    def test_stop_starts_watcher_only_when_fully_idle(self):
+        for job_id in ("first", "second"):
+            self.store.register_active("parent", job_id)
+        payload = {"terminationReason": "NO_TOOL_CALL", "conversationId": "parent",
+                   "fullyIdle": True, "continuationActive": False, "executionNum": 1}
+        response = self._hook("stop", payload)
+        self.assertEqual(response["decision"], "continue")
+        for token in ("2 active Codex background tasks", "first", "second", "run_command", "WaitMsBeforeAsync=500",
+                      CLI.as_posix(), "wait", "--conversation=parent"):
+            self.assertIn(token, response["reason"])
+        self.assertEqual(self._hook("stop", {**payload, "continuationActive": True}), {})
+        self.assertEqual(self._hook("stop", {**payload, "fullyIdle": False}), {})
+
+    def test_stop_skips_other_reasons_and_caps(self):
+        self._complete("waiting", 1)
+        payload = {"terminationReason": "NO_TOOL_CALL", "conversationId": "parent"}
+        for reason in ("USER_CANCELED", "ERROR", "MAX_INVOCATIONS"):
+            with self.subTest(reason=reason):
+                self.assertEqual(self._hook("stop", {**payload, "terminationReason": reason}), {})
+        self.assertEqual(self._hook("stop", {**payload, "executionNum": 10}), {})
+        self.env["CODEX_HANDOFF_MAX_STOP_CONTINUATIONS"] = "2"
+        self.assertEqual(self._hook("stop", {**payload, "executionNum": "2"}), {})
+        self.assertEqual(self._hook("stop", {**payload, "conversationId": ""}), {})
+        self.assertEqual(self.store.status("parent")["pending_count"], 1)
+
+    def test_hook_fails_open_on_invalid_stdin(self):
+        for mode, expected in (("stop", {}), ("pre-tool", {"decision": "allow"})):
+            for stdin in ("{bad json", "null", ""):
+                with self.subTest(mode=mode, stdin=stdin):
+                    self.assertEqual(json.loads(self._run(HOOK, mode, stdin=stdin).stdout), expected)

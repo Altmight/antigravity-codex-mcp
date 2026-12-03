@@ -6,7 +6,7 @@ import atexit
 from collections import deque
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -24,6 +24,7 @@ import uuid
 from codex_mcp.__version__ import __version__
 from codex_mcp.discovery import find_codex_exe, read_codex_defaults
 from codex_mcp.git_audit import compute_git_delta, get_git_status_map
+from codex_mcp.handoff_queue import HandoffQueueStore
 from codex_mcp.telemetry import TelemetryStore, _normalize_token_usage
 
 
@@ -64,7 +65,9 @@ class _PendingRequest:
 class CodexAppServerClient:
     """Thread-safe persistent wrapper around official `codex app-server --stdio`."""
 
-    def __init__(self, codex_exe: str | None = None) -> None:
+    def __init__(
+        self, codex_exe: str | None = None, handoff_queue_dir: Path | None = None
+    ) -> None:
         self._explicit_exe = codex_exe
         self._resolved_exe: str | None = None
         self._proc: subprocess.Popen[str] | None = None
@@ -88,6 +91,7 @@ class CodexAppServerClient:
         self.telemetry = TelemetryStore()
         self._quota_cache_path = self.telemetry.path.parent / "codex-mcp-quota-cache.json"
         self._load_quota_disk_cache()
+        self.handoff_queue = HandoffQueueStore(handoff_queue_dir)
         atexit.register(self.shutdown)
 
     @property
@@ -847,6 +851,9 @@ class CodexAppServerClient:
         sandbox: str = "workspace-write",
         thread_id: str | None = None,
         timeout_sec: float | None = None,
+        parent_conversation_id: str | None = None,
+        agent_label: str | None = None,
+        handoff_callback: bool = True,
     ) -> dict[str, Any]:
         if not os.path.isdir(cwd):
             raise ValueError(f"Working directory does not exist: {cwd}")
@@ -874,36 +881,63 @@ class CodexAppServerClient:
             "result": None,
             "error": None,
         }
+        if handoff_callback:
+            started_at_ns = time.time_ns()
+            seconds, nanoseconds = divmod(started_at_ns, 1_000_000_000)
+            started_at = datetime.fromtimestamp(seconds, timezone.utc).replace(
+                microsecond=nanoseconds // 1000
+            ).isoformat()
+            self.handoff_queue.register_active(
+                parent_conversation_id,
+                job_id,
+                agent_label=agent_label,
+                cwd=cwd,
+                model=expected_model,
+                reasoning_effort=expected_effort,
+                sandbox=sandbox,
+                thread_id=thread_id,
+                started_at=started_at,
+                started_at_ns=started_at_ns,
+            )
+            job["_handoff"] = (parent_conversation_id, agent_label, started_at)
         with self._state_lock:
             self._jobs[job_id] = job
 
         def _on_progress(tid: str, turn_id: str | None, m: str | None, e: str | None, st: str, note: str | None) -> None:
             with self._state_lock:
-                j = self._jobs.get(job_id)
-                if not j:
-                    return
-                j["thread_id"] = tid
-                if turn_id:
-                    j["turn_id"] = turn_id
-                if m:
-                    j["model"] = m
-                if e:
-                    j["reasoning_effort"] = e
-                if note:
-                    j["progress_note"] = note
+                if job["status"] == "cancelled":
+                    if not turn_id:
+                        raise RuntimeError("Codex task was cancelled before the turn started.")
+                    interrupt = not job["turn_id"]
+                    job["turn_id"] = turn_id
+                else:
+                    interrupt = False
+                    job["thread_id"] = tid
+                    if turn_id:
+                        job["turn_id"] = turn_id
+                    if m:
+                        job["model"] = m
+                    if e:
+                        job["reasoning_effort"] = e
+                    if note:
+                        job["progress_note"] = note
+            if interrupt:
+                self._try_interrupt(tid, turn_id)
 
         def _on_milestone(kind: str, label: str) -> None:
             with self._state_lock:
-                j = self._jobs.get(job_id)
-                if not j:
+                if job["status"] != "running":
                     return
-                steps: list[dict[str, str]] = j["steps"]
+                steps: list[dict[str, str]] = job["steps"]
                 steps.append(
                     {"ts": datetime.now().astimezone().isoformat(timespec="seconds"), "kind": kind, "label": label}
                 )
                 del steps[:-12]
 
         def _worker() -> None:
+            with self._state_lock:
+                if job["status"] != "running":
+                    return
             try:
                 res = self.run_task(
                     prompt=prompt,
@@ -918,23 +952,28 @@ class CodexAppServerClient:
                     _telemetry_tool="codex_start_task",
                     _job_id=job_id,
                 )
-                with self._state_lock:
-                    j = self._jobs.get(job_id)
-                    if j and j["status"] != "cancelled":
-                        j["status"] = "completed"
-                        j["model"] = res.get("model")
-                        j["reasoning_effort"] = res.get("reasoning_effort")
-                        j["thread_id"] = res.get("thread_id")
-                        j["turn_id"] = res.get("turn_id")
-                        j["result"] = res
             except Exception as exc:
+                completed_at_ns = time.time_ns()
                 with self._state_lock:
-                    j = self._jobs.get(job_id)
-                    if j and j["status"] != "cancelled":
-                        j["status"] = "failed"
-                        j["error"] = str(exc)
+                    if job["status"] == "running":
+                        job["error"] = str(exc)
+                        self._finish_job_locked(job, "failed", completed_at_ns)
+            else:
+                completed_at_ns = time.time_ns()
+                with self._state_lock:
+                    if job["status"] == "running":
+                        for key in ("model", "reasoning_effort", "thread_id", "turn_id"):
+                            job[key] = res.get(key)
+                        job["result"] = res
+                        self._finish_job_locked(job, "completed", completed_at_ns)
 
-        threading.Thread(target=_worker, daemon=True).start()
+        try:
+            threading.Thread(target=_worker, daemon=True).start()
+        except RuntimeError as exc:
+            with self._state_lock:
+                job["error"] = str(exc)
+                self._finish_job_locked(job, "failed", time.time_ns())
+            raise
         return {
             "job_id": job_id,
             "status": "running",
@@ -947,12 +986,45 @@ class CodexAppServerClient:
             "steps": [],
         }
 
+    def _finish_job_locked(self, job: dict[str, Any], status: str, completed_at_ns: int) -> None:
+        # Keep the terminal status and its handoff ID in the same job snapshot.
+        job["status"] = status
+        handoff = job.get("_handoff")
+        if handoff is None:
+            return
+        conversation_id, agent_label, started_at = handoff
+        result = job["result"] or {}
+        try:
+            event = self.handoff_queue.enqueue_completion(
+                conversation_id,
+                status=status,
+                job_id=job["job_id"],
+                thread_id=job["thread_id"],
+                agent_label=agent_label,
+                started_at=started_at,
+                completed_at_ns=completed_at_ns,
+                duration_ms=result.get("duration_ms", int((time.monotonic() - job["started_at"]) * 1000)),
+                model=job["model"],
+                reasoning_effort=job["reasoning_effort"],
+                sandbox=job["sandbox"],
+                cwd=job["cwd"],
+                changed_files=result.get("changed_files"),
+                diff_stat=result.get("diff_stat"),
+                summary=result.get("text"),
+                error=job["error"],
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            job["handoff_error"] = str(exc)
+        else:
+            job["handoff_event_id"] = event["event_id"]
+
     def task_status(self, job_id: str) -> dict[str, Any]:
         with self._state_lock:
             job = self._jobs.get(job_id)
             if not job:
                 raise ValueError(f"Unknown job_id: {job_id}")
             snapshot = dict(job)
+            snapshot.pop("_handoff", None)
             snapshot["steps"] = [dict(s) for s in job.get("steps") or []]
         snapshot["elapsed_ms"] = int((time.monotonic() - snapshot.pop("started_at")) * 1000)
         return snapshot
@@ -962,13 +1034,39 @@ class CodexAppServerClient:
             job = self._jobs.get(job_id)
             if not job:
                 raise ValueError(f"Unknown job_id: {job_id}")
-            tid = job.get("thread_id")
-            turn_id = job.get("turn_id")
+            tid = turn_id = None
             if job["status"] == "running":
-                job["status"] = "cancelled"
+                tid, turn_id = job["thread_id"], job["turn_id"]
+                self._finish_job_locked(job, "cancelled", time.time_ns())
         if tid and turn_id:
             self._try_interrupt(tid, turn_id)
         return self.task_status(job_id)
+
+    def handoff_queue_action(
+        self,
+        action: str,
+        parent_conversation_id: str | None = None,
+        event_id: str | None = None,
+        job_ids: list[str] | None = None,
+        include_active: bool = False,
+    ) -> dict[str, Any]:
+        store = self.handoff_queue
+        if action == "status":
+            result = store.status(parent_conversation_id)
+        elif action == "next":
+            result = store.claim_next(parent_conversation_id, job_ids)
+        elif action == "ack":
+            if not event_id:
+                raise ValueError("event_id is required for the ack action.")
+            result = store.ack_event(parent_conversation_id, event_id)
+        elif action == "clear":
+            result = store.clear_queue(parent_conversation_id, include_active)
+        else:
+            raise ValueError(f"Unknown handoff queue action: {action}")
+        if action in {"ack", "clear"}:
+            counts = store.status(parent_conversation_id)
+            result.update(pending_count=counts["pending_count"], active_count=counts["active_count"])
+        return {"action": action, **result}
 
     def manage_threads(self, action: str, thread_id: str | None = None) -> dict[str, Any]:
         if action == "list":

@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-labelledby="logoTitle">
+  <title id="logoTitle">Codex Orchestrator</title>
+  <!-- Handoff queue: FIFO head (amber) followed by waiting handoffs. -->
+  <rect x="14" y="14" width="42" height="24" rx="12" fill="#B9762A"/>
+  <rect x="14" y="46" width="36" height="24" rx="12" fill="#1E8496"/>
+  <rect x="14" y="78" width="30" height="24" rx="12" fill="#1E8496"/>
+  <!-- Multi-node fan-in: queued handoffs are delegated into the orchestrator hub. -->
+  <path d="M56 26 L73.7 42.1" stroke="#1E8496" stroke-width="4" stroke-linecap="round" fill="none"/>
+  <path d="M50 58 L67.5 58" stroke="#1E8496" stroke-width="4" stroke-linecap="round" fill="none"/>
+  <path d="M44 90 L71.6 71.2" stroke="#1E8496" stroke-width="4" stroke-linecap="round" fill="none"/>
+  <!-- Orchestrator hub: the local CodexMCP endpoint coordinating the nodes. -->
+  <circle cx="91" cy="58" r="20" stroke="#1E8496" stroke-width="7" fill="none"/>
+  <circle cx="91" cy="58" r="7" fill="#B9762A"/>
+  <!-- Callback wakeup: the finished result is queued back to the waiting agent. -->
+  <path d="M83.9 80.4 C83.9 110 29 114 29 112" stroke="#1E8496" stroke-width="5" stroke-dasharray="7 6" stroke-linecap="round" fill="none"/>
+  <polygon points="29,105 24.5,112 33.5,112" fill="#1E8496"/>
+</svg>
