@@ -125,6 +125,12 @@ class TestCodexDiscoveryAndConfig(unittest.TestCase):
             delta = codex_client.compute_git_delta(tmp, None)
             self.assertEqual(delta, {"is_git_repo": False, "changed_files": [], "diff_stat": ""})
 
+    def test_git_audit_does_not_inherit_mcp_stdin(self) -> None:
+        not_a_repo = subprocess.CompletedProcess(["git"], 128, stdout="", stderr="")
+        with mock.patch("codex_mcp.git_audit.subprocess.run", return_value=not_a_repo) as run_git:
+            self.assertIsNone(codex_client.get_git_status_map("."))
+        self.assertEqual(run_git.call_args.kwargs.get("stdin"), subprocess.DEVNULL)
+
     def test_git_delta_detects_edits_to_already_dirty_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
