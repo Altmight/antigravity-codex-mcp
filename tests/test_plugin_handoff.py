@@ -71,6 +71,79 @@ class TestPluginArtifacts(unittest.TestCase):
         self.assertEqual(logo.get("viewBox").split(), ["0", "0", "128", "128"])
         self.assertGreater(len(logo), 0)
 
+    def test_plugin_rule_has_no_frontmatter_and_fits_budget(self):
+        rule_path = PLUGIN / "rules" / "AGENTS.md"
+        self.assertTrue(rule_path.is_file())
+        content = rule_path.read_text(encoding="utf-8")
+        self.assertFalse(content.lstrip().startswith("---"))
+        self.assertLess(len(content.encode("utf-8")), 24000)
+        self.assertIn("codex-orchestration", content)
+
+    def test_skill_references_and_yaml_templates(self):
+        skill_dir = PLUGIN / "skills" / "codex-orchestration"
+        skill_text = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
+        self.assertTrue(skill_text.startswith("---"))
+        self.assertIn("name: codex-orchestration", skill_text)
+
+        expected_refs = (
+            "task-boundary.md",
+            "session-boundary.md",
+            "handoff-protocol.md",
+            "handoff-routing.md",
+            "persistence.md",
+        )
+        for name in expected_refs:
+            ref_path = skill_dir / "references" / name
+            self.assertTrue(ref_path.is_file(), f"Missing reference: {name}")
+            self.assertIn(f"references/{name}", skill_text)
+
+        expected_templates = {
+            "task-brief-compact.md": (
+                "schema_version: 1", "protocol: task-brief", "depth: compact",
+                "task_id:", "revision:", "attempt:", "thread_id:", "cwd:",
+                "sandbox:", "base_commit:", "worktree_isolated:",
+            ),
+            "task-brief-full.md": (
+                "schema_version: 1", "protocol: task-brief", "depth: full",
+                "task_id:", "revision:", "attempt:", "thread_id:", "cwd:",
+                "sandbox:", "base_commit:", "worktree_isolated:",
+            ),
+            "task-return.md": (
+                "schema_version: 1", "protocol: task-return", "task_id:",
+                "revision:", "attempt:", "thread_id:", "job_id:", "execution:",
+                "requested_model:", "reported_model:", "model_provenance:",
+                "requested_reasoning_effort:", "reported_reasoning_effort:", "reasoning_provenance:",
+            ),
+            "session-checkpoint.md": (
+                "schema_version: 1", "protocol: session-checkpoint", "tier:",
+                "session_owner:", "owner_id:", "checkpoint_revision:", "updated_at:",
+                "parent_conversation_id:", "worktree_path:", "branch:", "head_commit:",
+                "related_tasks:",
+            ),
+            "escalation-report.md": (
+                "schema_version: 1", "protocol: escalation", "severity:",
+                "decision_owner:", "task_id:", "revision:", "attempt:",
+                "thread_id:", "job_id:",
+            ),
+        }
+        for name, required_tokens in expected_templates.items():
+            tpl_path = skill_dir / "templates" / name
+            self.assertTrue(tpl_path.is_file(), f"Missing template: {name}")
+            self.assertIn(f"templates/{name}", skill_text)
+            text = tpl_path.read_text(encoding="utf-8")
+            self.assertTrue(text.startswith("```yaml\n"), f"{name} must start with a YAML metadata block")
+            yaml_block = text.split("```yaml\n", 1)[1].split("\n```", 1)[0]
+            for token in required_tokens:
+                self.assertIn(token, yaml_block, f"{name} missing YAML field {token!r}")
+            if name.startswith("task-brief-"):
+                self.assertNotIn("job_id: pending", yaml_block)
+
+    def test_setup_script_does_not_auto_delete_legacy_rule(self):
+        script = (PLUGIN.parents[1] / "setup_codex_mcp.ps1").read_text(encoding="utf-8")
+        self.assertIn("Detected legacy global rule", script)
+        self.assertIn("ForceOverwriteRule", script)
+        self.assertNotIn("Remove-Item -Force $LegacyGlobalRulePath", script)
+
 
 class TestPluginHandoff(unittest.TestCase):
     def setUp(self):

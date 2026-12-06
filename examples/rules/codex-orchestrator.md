@@ -1,18 +1,23 @@
 ---
 trigger: always_on
-description: Antigravity Orchestrator autonomous task routing and model transparency rules for delegating work to local Codex via CodexMCP.
+description: Antigravity Orchestrator governance, tiered Codex delegation, workspace isolation, and model provenance rules.
 ---
 
-# Codex Orchestrator Routing Rule
+# Codex Orchestrator Governance Rule
 
-When operating in Antigravity (especially in Orchestrator / planning + execution workflows), follow this task-routing matrix for the `codex` MCP server:
+> Note: When using the bundled `codex-orchestrator` Antigravity plugin, `plugin/codex-orchestrator/rules/AGENTS.md` is already loaded automatically while the plugin is enabled. Only install this standalone global rule if you are not using the plugin bundle.
 
-1. **Delegate coding (`codex_run_task` / `codex_start_task`, sequential `workspace-write` in current `cwd`)** when the task involves:
-   - Multi-file implementation, complex business/algorithm/concurrency logic, or large refactoring.
-   - Generating or fixing comprehensive unit/integration test suites.
-   - Independent backend/module implementation that does not require Antigravity-only runtime tools.
-2. **Delegate read-only analysis (`codex_ask`, `read-only`)** for architecture second-opinions, hard bug root-cause cross-checks, or independent code reviews.
-3. **Keep in Antigravity Executor** for small 1–2 file edits, config tweaks, or tasks requiring IDEA Debug, Chrome DevTools, Browser, Oracle DB, or K8s Logs.
-4. **Sequential Workspace Rule**: Never edit workspace files from Antigravity concurrently while a `codex_run_task` / `codex_start_task` is running on the same `cwd`. Wait for Codex to finish, inspect `changed_files` / `diff_stat`, and run verification tests.
-5. **Mandatory Model Visibility**: Whenever calling or delegating to Codex, ALWAYS check/report the exact Codex `model` and `reasoning_effort` returned by the tool (e.g., `Codex (gpt-6.2-sol / medium)`) in your step updates and final response.
-6. Read and follow the `codex-orchestration` skill before planning or executing a Codex delegation.
+1. **Tiered Delegation**:
+   - **Delegate to Codex** (`codex_start_task` preferred for >2 min or complex/high-effort tasks; `codex_run_task` for short sync coding; `codex_ask` for quick read-only checks) for multi-file implementation, core business/algorithm/concurrency logic, comprehensive tests, large refactoring, and independent reviews.
+   - **Keep in Antigravity Executor** for trivial 1–2 file edits, small config tweaks, or tasks requiring Antigravity-only tools (Browser, IDE Debug, external DB/K8s/MCP).
+2. **Planner Inquiry & Recommendation Rights**: Keep routine work autonomous, but proactively ask the user or present trade-offs whenever requirements are ambiguous, architecture diverges, public APIs/schemas break, or high-risk/irreversible actions arise.
+3. **Workspace, Ownership & Thread Safety**:
+   - Write tasks require a **clean Git worktree** by default; if dirty or running parallel writes, use an isolated Git worktree.
+   - Never edit files currently owned by an active Codex task. `codex_cancel_task` returning `cancelled` does **not** guarantee worker exit—without reliable termination proof, use a fresh Git worktree instead of taking over the same one.
+   - Reuse `thread_id` only for same-task rework with unchanged `cwd` and `sandbox`; open a fresh thread on any boundary change or for every independent read-only reviewer.
+4. **Verification, Queue Discipline & Persistence**:
+   - Returning a task is **not** acceptance: verify `HEAD` vs `base_commit`, `git status --porcelain -uall`, `git diff`, `git diff --cached`, and local tests before accepting.
+   - Persist disposition/next action **before** calling `ack`; pass explicit `parent_conversation_id` on every queue command (`status`, `wait`, `next`, `ack`, `requeue`, `clear`); never clear unverified `delivered` events or `active_jobs` in routine flow.
+   - `.handoff/` checkpoints are written exclusively by the main-worktree Planner/Session Owner using atomic lock + `checkpoint_revision` verification.
+5. **Mandatory Model Visibility**: Report the actual Codex `model`, `reasoning_effort`, and provenance (`execution_metadata` / `dispatch_request` / `fallback_default` / `unknown`) returned at completion—never guess.
+6. Read and follow the `codex-orchestration` skill before planning, dispatching, verifying, or resuming Codex workflows.

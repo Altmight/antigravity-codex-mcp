@@ -1,6 +1,7 @@
 param(
     [switch]$LegacyGlobalMcp,
-    [switch]$WithRule
+    [switch]$WithRule,
+    [switch]$ForceOverwriteRule
 )
 
 $ErrorActionPreference = "Stop"
@@ -85,12 +86,24 @@ if (Test-Path $LegacyLooseSkillDir) {
     Write-Host "[OK] Migrated & removed loose skill -> $LegacyLooseSkillDir"
 }
 
-# 4. Optional: install always_on Rule only when -WithRule is passed
+# 4. Detect legacy standalone global rule (NEVER auto-delete or silently overwrite user edits)
+$RuleTargetDir = Join-Path $GeminiConfigDir "rules"
+$LegacyGlobalRulePath = Join-Path $RuleTargetDir "codex-orchestrator.md"
 if ($WithRule) {
-    $RuleTargetDir = Join-Path $GeminiConfigDir "rules"
     New-Item -ItemType Directory -Force -Path $RuleTargetDir | Out-Null
-    Copy-Item -Force (Join-Path $RepoDir "examples\rules\codex-orchestrator.md") (Join-Path $RuleTargetDir "codex-orchestrator.md")
-    Write-Host "[OK] Synced rule  -> $RuleTargetDir\codex-orchestrator.md"
+    if ((Test-Path $LegacyGlobalRulePath) -and (-not $ForceOverwriteRule)) {
+        Write-Host "[WARN] Standalone rule already exists at $LegacyGlobalRulePath."
+        Write-Host "       Skipped overwriting to preserve your custom edits (pass -ForceOverwriteRule to overwrite)."
+        Write-Host "       Note: The plugin already bundles rules/AGENTS.md automatically when enabled."
+    } else {
+        Copy-Item -Force (Join-Path $RepoDir "examples\rules\codex-orchestrator.md") $LegacyGlobalRulePath
+        Write-Host "[OK] Synced standalone rule -> $LegacyGlobalRulePath"
+        Write-Host "[WARN] The plugin also bundles rules/AGENTS.md; review both files to avoid redundant rule text."
+    }
+} elseif (Test-Path $LegacyGlobalRulePath) {
+    Write-Host "[WARN] Detected legacy global rule at $LegacyGlobalRulePath."
+    Write-Host "       The codex-orchestrator plugin now bundles rules/AGENTS.md automatically when enabled."
+    Write-Host "       Left your existing file untouched; review or remove it manually if you do not need both."
 }
 
 # 5. Run doctor check
