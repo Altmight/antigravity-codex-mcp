@@ -24,10 +24,12 @@ New-Item -ItemType Directory -Force -Path $GeminiConfigDir | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $GeminiConfigDir "plugins") | Out-Null
 
 # 1. Sync Antigravity plugin bundle -> ~/.gemini/config/plugins/codex-orchestrator
-if (Test-Path $PluginTargetDir) {
-    Remove-Item -Recurse -Force $PluginTargetDir
+# Update files in place without removing the root directory handle (Antigravity's file watcher
+# or running MCP child processes may hold an open directory handle on Windows).
+New-Item -ItemType Directory -Force -Path $PluginTargetDir | Out-Null
+Get-ChildItem -Path $PluginSourceDir -Force | ForEach-Object {
+    Copy-Item -Path $_.FullName -Destination $PluginTargetDir -Recurse -Force
 }
-Copy-Item -Recurse -Force $PluginSourceDir $PluginTargetDir
 
 # Bundle a standalone copy of handoff_queue.py alongside plugin scripts so the plugin works self-contained
 Copy-Item -Force $QueueSourcePath (Join-Path $PluginTargetDir "scripts\handoff_queue.py")
