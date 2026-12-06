@@ -25,10 +25,30 @@ New-Item -ItemType Directory -Force -Path (Join-Path $GeminiConfigDir "plugins")
 
 # 1. Sync Antigravity plugin bundle -> ~/.gemini/config/plugins/codex-orchestrator
 # Update files in place without removing the root directory handle (Antigravity's file watcher
-# or running MCP child processes may hold an open directory handle on Windows).
+# or running MCP child processes may hold an open directory handle on Windows), while pruning
+# stale files/directories that no longer exist in the source plugin bundle.
 New-Item -ItemType Directory -Force -Path $PluginTargetDir | Out-Null
+$PreservedRelPaths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+@("mcp_config.json", "scripts\handoff_queue.py") | ForEach-Object { [void]$PreservedRelPaths.Add($_) }
+$SourceRelFiles = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+Get-ChildItem -Path $PluginSourceDir -Recurse -File -Force | ForEach-Object {
+    $rel = $_.FullName.Substring($PluginSourceDir.Length).TrimStart('\', '/')
+    [void]$SourceRelFiles.Add($rel)
+}
+Get-ChildItem -Path $PluginTargetDir -Recurse -File -Force | ForEach-Object {
+    $rel = $_.FullName.Substring($PluginTargetDir.Length).TrimStart('\', '/')
+    if ((-not $SourceRelFiles.Contains($rel)) -and (-not $PreservedRelPaths.Contains($rel)) -and ($rel -notlike "*\__pycache__\*") -and ($rel -notlike "__pycache__\*")) {
+        Remove-Item -Force $_.FullName
+    }
+}
 Get-ChildItem -Path $PluginSourceDir -Force | ForEach-Object {
     Copy-Item -Path $_.FullName -Destination $PluginTargetDir -Recurse -Force
+}
+# Remove empty stale subdirectories (bottom-up) without touching the root directory handle
+Get-ChildItem -Path $PluginTargetDir -Recurse -Directory -Force | Sort-Object { $_.FullName.Length } -Descending | ForEach-Object {
+    if ((Get-ChildItem -Path $_.FullName -Force | Measure-Object).Count -eq 0) {
+        Remove-Item -Force $_.FullName -ErrorAction SilentlyContinue
+    }
 }
 
 # Bundle a standalone copy of handoff_queue.py alongside plugin scripts so the plugin works self-contained

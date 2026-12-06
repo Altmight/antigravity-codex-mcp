@@ -400,6 +400,166 @@ else:
         self.assertEqual(merged["checkpoint_revision"], 3)
         self.assertEqual(read_checkpoint_metadata(checkpoint)["owner_id"], loser)
 
+    def test_cross_process_requeue_on_same_delivered_event_is_atomic(self):
+        event = self.store.enqueue_completion("mp-race", job_id="job-mp", status="completed", completed_at_ns=10)
+        self.store.claim_next("mp-race")
+        go_file = self.root / "go.flag"
+        ready_dir = self.root / "ready"
+        ready_dir.mkdir()
+        script = """
+import json
+from pathlib import Path
+import sys
+import time
+from codex_mcp import HandoffQueueStore
+
+root, event_id, worker, go_flag, ready_dir = sys.argv[1:6]
+(Path(ready_dir) / worker).write_text("ready", encoding="utf-8")
+while not Path(go_flag).exists():
+    time.sleep(0.005)
+store = HandoffQueueStore(Path(root))
+res = store.requeue_event("mp-race", event_id, requeued_by=f"proc-{worker}", requeue_reason="confirmed_terminated")
+print(json.dumps({"requeued": res["requeued"], "reason": res["reason"]}))
+"""
+        repo_root = Path(__file__).resolve().parents[1]
+        procs = [
+            subprocess.Popen(
+                [sys.executable, "-c", script, str(self.root), event["event_id"], str(i), str(go_file), str(ready_dir)],
+                cwd=repo_root,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for i in range(2)
+        ]
+        try:
+            deadline = time.monotonic() + 10
+            while len(list(ready_dir.iterdir())) < 2 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            go_file.write_text("go", encoding="utf-8")
+            results = []
+            for proc in procs:
+                out, err = proc.communicate(timeout=20)
+                self.assertEqual(proc.returncode, 0, err)
+                results.append(json.loads(out))
+        finally:
+            for proc in procs:
+                if proc.poll() is None:
+                    proc.kill()
+
+        self.assertEqual(sum(1 for item in results if item["requeued"]), 1)
+        self.assertEqual(sum(1 for item in results if not item["requeued"] and item["reason"] == "already_pending"), 1)
+        status = self.store.status("mp-race")
+        self.assertEqual(status["pending_count"], 1)
+        self.assertEqual(len(status["pending_queue"][0]["requeue_history"]), 1)
+
+    def test_cross_process_checkpoint_updates_and_crash_recovery_and_atomicity(self):
+        checkpoint = self.root / ".handoff" / "handoff.md"
+        template = (
+            "```yaml\n"
+            "schema_version: 1\n"
+            "protocol: session-checkpoint\n"
+            "tier: 1\n"
+            "session_owner:\n"
+            "  owner_id: init-owner\n"
+            "  checkpoint_revision: 1\n"
+            '  updated_at: "2026-12-06T00:00:00Z"\n'
+            "```\n\n"
+            "# Session Checkpoint\n"
+            "Body: {body}\n"
+        )
+        update_checkpoint(checkpoint, owner_id="init-owner", expected_revision=0, content=template.format(body="v1"))
+
+        # 1. Two independent OS processes race to update revision 1 -> only one succeeds
+        go_file = self.root / "cp_go.flag"
+        ready_dir = self.root / "cp_ready"
+        ready_dir.mkdir()
+        race_script = """
+import json
+from pathlib import Path
+import sys
+import time
+from codex_mcp import CheckpointConflictError, read_checkpoint_metadata, update_checkpoint
+
+cp_path, owner, go_flag, ready_dir, content = sys.argv[1:6]
+meta = read_checkpoint_metadata(cp_path)
+(Path(ready_dir) / owner).write_text("ready", encoding="utf-8")
+while not Path(go_flag).exists():
+    time.sleep(0.005)
+try:
+    res = update_checkpoint(cp_path, owner_id=owner, expected_revision=meta["checkpoint_revision"], content=content, allow_takeover=True)
+    print(json.dumps({"outcome": "ok", "rev": res["checkpoint_revision"]}))
+except CheckpointConflictError:
+    print(json.dumps({"outcome": "conflict"}))
+"""
+        repo_root = Path(__file__).resolve().parents[1]
+        procs = [
+            subprocess.Popen(
+                [sys.executable, "-c", race_script, str(checkpoint), owner, str(go_file), str(ready_dir), template.format(body=owner)],
+                cwd=repo_root,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for owner in ("proc-planner-1", "proc-planner-2")
+        ]
+        try:
+            deadline = time.monotonic() + 10
+            while len(list(ready_dir.iterdir())) < 2 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            go_file.write_text("go", encoding="utf-8")
+            outcomes = []
+            for proc in procs:
+                out, err = proc.communicate(timeout=20)
+                self.assertEqual(proc.returncode, 0, err)
+                outcomes.append(json.loads(out)["outcome"])
+        finally:
+            for proc in procs:
+                if proc.poll() is None:
+                    proc.kill()
+
+        self.assertEqual(sorted(outcomes), ["conflict", "ok"])
+        self.assertEqual(read_checkpoint_metadata(checkpoint)["checkpoint_revision"], 2)
+
+        # 2. A process holding the OS lock crashes abruptly via os._exit(1) -> OS releases lock and next writer succeeds
+        lock_path = checkpoint.parent / f".{checkpoint.name}.lock"
+        crash_script = """
+import os
+from pathlib import Path
+import sys
+from codex_mcp.handoff_queue import _acquire_os_lock
+
+lock_path = Path(sys.argv[1])
+lock_path.parent.mkdir(parents=True, exist_ok=True)
+handle = lock_path.open("a+b")
+_acquire_os_lock(handle)
+os._exit(1)
+"""
+        crashed = subprocess.run([sys.executable, "-c", crash_script, str(lock_path)], cwd=repo_root, timeout=15)
+        self.assertEqual(crashed.returncode, 1)
+        recovered = update_checkpoint(
+            checkpoint,
+            owner_id="proc-planner-recovery",
+            expected_revision=2,
+            content=template.format(body="recovered-after-crash"),
+            allow_takeover=True,
+        )
+        self.assertEqual(recovered["checkpoint_revision"], 3)
+
+        # 3. Mid-update replace failure preserves original checkpoint intact with zero leftover .tmp files
+        before_bytes = checkpoint.read_bytes()
+        with mock.patch("codex_mcp.checkpoint.os.replace", side_effect=OSError("simulated crash during replace")):
+            with self.assertRaises(OSError):
+                update_checkpoint(
+                    checkpoint,
+                    owner_id="proc-planner-recovery",
+                    expected_revision=3,
+                    content=template.format(body="corrupted-attempt"),
+                )
+        self.assertEqual(checkpoint.read_bytes(), before_bytes)
+        self.assertEqual(read_checkpoint_metadata(checkpoint)["checkpoint_revision"], 3)
+        self.assertEqual(list(checkpoint.parent.glob("*.tmp")), [])
+
 
 class TestHandoffClientAndMcp(unittest.TestCase):
     def setUp(self):

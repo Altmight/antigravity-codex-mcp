@@ -138,11 +138,50 @@ class TestPluginArtifacts(unittest.TestCase):
             if name.startswith("task-brief-"):
                 self.assertNotIn("job_id: pending", yaml_block)
 
-    def test_setup_script_does_not_auto_delete_legacy_rule(self):
+    def test_setup_script_does_not_auto_delete_legacy_rule_and_prunes_stale_plugin_files(self):
         script = (PLUGIN.parents[1] / "setup_codex_mcp.ps1").read_text(encoding="utf-8")
         self.assertIn("Detected legacy global rule", script)
         self.assertIn("ForceOverwriteRule", script)
         self.assertNotIn("Remove-Item -Force $LegacyGlobalRulePath", script)
+        self.assertIn("PreservedRelPaths", script)
+        self.assertIn("SourceRelFiles", script)
+
+        if os.name == "nt":
+            with TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                src = tmp_path / "src_plugin"
+                dst = tmp_path / "dst_plugin"
+                (src / "skills" / "keep").mkdir(parents=True)
+                (src / "skills" / "keep" / "SKILL.md").write_text("v2", encoding="utf-8")
+                (dst / "skills" / "keep").mkdir(parents=True)
+                (dst / "skills" / "keep" / "SKILL.md").write_text("v1", encoding="utf-8")
+                (dst / "skills" / "stale_old_skill").mkdir(parents=True)
+                (dst / "skills" / "stale_old_skill" / "SKILL.md").write_text("stale", encoding="utf-8")
+                (dst / "scripts").mkdir(parents=True)
+                (dst / "scripts" / "handoff_queue.py").write_text("keep-bundled", encoding="utf-8")
+                (dst / "mcp_config.json").write_text("{}", encoding="utf-8")
+
+                # Execute the exact in-place sync + stale-prune block from setup_codex_mcp.ps1
+                start_marker = "# 1. Sync Antigravity plugin bundle"
+                end_marker = "# Bundle a standalone copy"
+                sync_block = start_marker + script.split(start_marker, 1)[1].split(end_marker, 1)[0]
+                ps_code = (
+                    f"$PluginSourceDir = '{src}'\n"
+                    f"$PluginTargetDir = '{dst}'\n"
+                    + sync_block
+                )
+                proc = subprocess.run(
+                    ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_code],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual((dst / "skills" / "keep" / "SKILL.md").read_text(encoding="utf-8"), "v2")
+                self.assertFalse((dst / "skills" / "stale_old_skill" / "SKILL.md").exists())
+                self.assertFalse((dst / "skills" / "stale_old_skill").exists())
+                self.assertTrue((dst / "mcp_config.json").is_file())
+                self.assertTrue((dst / "scripts" / "handoff_queue.py").is_file())
 
 
 class TestPluginHandoff(unittest.TestCase):
