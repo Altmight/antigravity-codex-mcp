@@ -138,6 +138,52 @@ class TestPluginArtifacts(unittest.TestCase):
             if name.startswith("task-brief-"):
                 self.assertNotIn("job_id: pending", yaml_block)
 
+    def test_context_governance_skill_artifacts_and_non_protocol_templates(self):
+        skill_dir = PLUGIN / "skills" / "context-governance"
+        skill_text = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
+        self.assertTrue(skill_text.startswith("---"))
+        self.assertIn("name: context-governance", skill_text)
+        for token in ("Priority 0", "Priority 1A", "Priority 1B", "Priority 1C", "DeleteConversation", "Resume & Verify"):
+            self.assertIn(token, skill_text)
+
+        expected_refs = (
+            "context-classification.md",
+            "session-boundary.md",
+            "context-budget.md",
+            "session-naming.md",
+            "context-transfer.md",
+        )
+        for name in expected_refs:
+            ref_path = skill_dir / "references" / name
+            self.assertTrue(ref_path.is_file(), f"Missing context-governance reference: {name}")
+            self.assertIn(f"references/{name}", skill_text)
+
+        # Verify narrowed Priority 0, MEDIUM qualitative scale, Cooldown expiry, and rollover queue audit
+        classification = (skill_dir / "references" / "context-classification.md").read_text(encoding="utf-8")
+        self.assertIn("HIGH > MEDIUM > LOW", classification)
+        self.assertIn("| `MEDIUM` |", classification)
+        boundary = (skill_dir / "references" / "session-boundary.md").read_text(encoding="utf-8")
+        self.assertIn("Same repo ≠ same worktree", boundary)
+        self.assertIn("Priority 1C", boundary)
+        self.assertIn("only within the current session", boundary)
+        transfer = (skill_dir / "references" / "context-transfer.md").read_text(encoding="utf-8")
+        for queue_token in ("active_jobs", "pending_queue", "delivered_queue", "DeleteConversation"):
+            self.assertIn(queue_token, transfer)
+
+        # User-facing templates must NOT masquerade as a 5th/6th handoff protocol
+        for name, required_tokens in {
+            "session-routing.md": ("Must Transfer", "Optional Context", "Must Exclude", "ConversationService"),
+            "new-session-starter.md": ("Must Transfer", "Optional Context", "Must Exclude", "Resume & Verify"),
+        }.items():
+            tpl_path = skill_dir / "templates" / name
+            self.assertTrue(tpl_path.is_file(), f"Missing context-governance template: {name}")
+            self.assertIn(f"templates/{name}", skill_text)
+            text = tpl_path.read_text(encoding="utf-8")
+            self.assertNotIn("schema_version:", text, f"{name} must not declare schema_version protocol header")
+            self.assertNotIn("protocol:", text, f"{name} must not declare protocol header")
+            for token in required_tokens:
+                self.assertIn(token, text, f"{name} missing expected guidance {token!r}")
+
     def test_setup_script_does_not_auto_delete_legacy_rule_and_prunes_stale_plugin_files(self):
         script = (PLUGIN.parents[1] / "setup_codex_mcp.ps1").read_text(encoding="utf-8")
         self.assertIn("Detected legacy global rule", script)
