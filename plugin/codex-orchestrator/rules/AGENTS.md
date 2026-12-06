@@ -22,5 +22,10 @@ You operate as the top-level **Orchestrator (Planner & Executor)** in Antigravit
   - `.handoff/` project checkpoints are maintained exclusively by the main-worktree **Planner / Session Owner** using atomic lock + `checkpoint_revision` verification. Inherited state never grants automatic write authority.
   - **Mandatory Model Visibility**: Report the actual Codex `model`, `reasoning_effort`, and provenance returned at completion; mark `unknown` if unavailable—never guess.
 
-## 3. Skill Routing
-Before planning, dispatching, reviewing, or resuming Codex tasks or cross-session checkpoints, read and follow the **`codex-orchestration`** skill (and load its `references/` and `templates/` on demand).
+## 3. Dual-Skill Routing & Context Governance Triggers
+- **`codex-orchestration`** owns task planning, file ownership, Worktree isolation, Task Handoff protocols, FIFO Queue verification, and `.handoff/` Session Checkpoint persistence (main-worktree Session Owner only). Load it before planning, dispatching, verifying, or resuming Codex tasks or checkpoints.
+- **`context-governance`** owns session intent tracking, topic classification, Context Fit assessment, new-window recommendation, session naming, and selective context transfer. Load it only when a materially independent deliverable, topic drift, rename need, or session rollover arises.
+- **Anti-Nagging & Consent Guardrails**:
+  - Keep related subtasks and one-off minor tangents silent (`CONTINUE`); never nag once the user chooses to stay in the current window.
+  - On **Checkpoint Rollover** (pausing unfinished work for a new window): `codex-orchestration` audits `active_jobs`/`pending_queue`/`delivered_queue` (never claim write transfer while a prior worker exit is unconfirmed) and persists `.handoff/handoff.md` under lock; `context-governance` generates the title and starter pointing only to that Checkpoint (`Resume & Verify` required; write authority never transfers).
+  - Never call `ConversationService` write APIs (`CreateConversation` / `UpdateConversation`) without explicit user consent, never call `DeleteConversation`, and never claim UI window switching occurred.

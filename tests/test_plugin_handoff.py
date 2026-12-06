@@ -18,6 +18,7 @@ import unittest
 from unittest import mock
 from xml.etree import ElementTree
 
+from codex_mcp.checkpoint import CheckpointOwnerError, read_checkpoint_metadata, update_checkpoint
 from codex_mcp.handoff_queue import HandoffQueueStore
 from codex_mcp import handoff_queue
 
@@ -75,9 +76,112 @@ class TestPluginArtifacts(unittest.TestCase):
         rule_path = PLUGIN / "rules" / "AGENTS.md"
         self.assertTrue(rule_path.is_file())
         content = rule_path.read_text(encoding="utf-8")
+        lines = content.splitlines()
+        byte_len = len(content.encode("utf-8"))
         self.assertFalse(content.lstrip().startswith("---"))
-        self.assertLess(len(content.encode("utf-8")), 24000)
-        self.assertIn("codex-orchestration", content)
+        self.assertLessEqual(len(lines), 40, f"AGENTS.md exceeded 40-line Phase 5 budget: {len(lines)} lines")
+        self.assertLessEqual(byte_len, 4500, f"AGENTS.md exceeded 4500-byte Phase 5 budget: {byte_len} bytes")
+        # Dual-skill routing and clear ownership separation
+        for token in (
+            "codex-orchestration",
+            "context-governance",
+            "Checkpoint Rollover",
+            "active_jobs",
+            "ConversationService",
+            "DeleteConversation",
+            "CONTINUE",
+        ):
+            self.assertIn(token, content, f"AGENTS.md missing dual-skill routing token {token!r}")
+        # Must remain a lightweight router, NOT duplicate full 5-dimension evaluation tables
+        self.assertNotIn("Goal Alignment", content)
+        self.assertNotIn("Cognitive Separation", content)
+
+    def test_dual_skill_checkpoint_rollover_end_to_end(self):
+        """Simulate both skills collaborating on 'pause today, continue in a new window tomorrow'."""
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            queue_dir = root / "queue_store"
+            repo = root / "workspace"
+            repo.mkdir()
+            conv_id = "conv-phase5-rollover"
+
+            # Prepare a clean git repo representing main worktree
+            for args in (
+                ("init", "-q"),
+                ("config", "user.email", "phase5@example.com"),
+                ("config", "user.name", "Phase5"),
+                ("config", "commit.gpgsign", "false"),
+            ):
+                subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+            (repo / "service.py").write_text("VALUE = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "baseline"], check=True, capture_output=True)
+            head_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+            store = HandoffQueueStore(queue_dir)
+            # Step 1 (codex-orchestration): active job still running -> queue audit MUST expose it before transfer
+            store.register_active(conv_id, "job-live-1", agent_label="TASK-501-r1-a1-rollover", cwd=str(repo))
+            pre_status = store.status(conv_id)
+            self.assertEqual(pre_status["active_count"], 1)
+            self.assertIn("job-live-1", pre_status["active_jobs"])
+
+            # Step 2 (codex-orchestration): worker completes, planner verifies and acks before clean rollover
+            evt = store.enqueue_completion(conv_id, job_id="job-live-1", status="completed", summary="Done")
+            claimed = store.claim_next(conv_id)["event"]
+            self.assertEqual(claimed["event_id"], evt["event_id"])
+            self.assertTrue(store.ack_event(conv_id, evt["event_id"])["acked"])
+            clean_status = store.status(conv_id)
+            self.assertEqual((clean_status["active_count"], clean_status["pending_count"], clean_status["delivered_count"]), (0, 0, 0))
+
+            # Step 3 (codex-orchestration): main-worktree Session Owner persists canonical Session Checkpoint under lock
+            cp_path = repo / ".handoff" / "handoff.md"
+            cp_body = (
+                "```yaml\n"
+                "schema_version: 1\n"
+                "protocol: session-checkpoint\n"
+                "tier: 1\n"
+                "session_owner:\n"
+                "  owner_id: planner-session-old\n"
+                "  checkpoint_revision: 1\n"
+                '  updated_at: "2026-12-06T00:00:00Z"\n'
+                f"parent_conversation_id: {conv_id}\n"
+                f"worktree_path: {repo.as_posix()}\n"
+                "branch: master\n"
+                f"head_commit: {head_sha}\n"
+                "related_tasks:\n"
+                "  - TASK-501\n"
+                "```\n\n"
+                "# Session Checkpoint\n"
+                "- [VERIFIED] TASK-501 (ACCEPTED)\n"
+                "- [ACCEPTED] DEC-501: Keep single canonical checkpoint under main worktree.\n"
+            )
+            created = update_checkpoint(cp_path, owner_id="planner-session-old", expected_revision=0, content=cp_body)
+            self.assertEqual(created["checkpoint_revision"], 1)
+
+            # Step 4 (context-governance): generate starter from template referencing canonical checkpoint only
+            starter_tpl = (PLUGIN / "skills" / "context-governance" / "templates" / "new-session-starter.md").read_text(encoding="utf-8")
+            recommended_title = "Codex Orchestrator｜Phase 5 联调｜新会话续接"
+            rendered_starter = (
+                starter_tpl
+                .replace("<项目名称>｜<核心目标>｜<阶段/交付物>", recommended_title)
+                .replace("<canonical-.handoff/handoff.md-path>", cp_path.as_posix())
+            )
+            self.assertNotIn("schema_version:", rendered_starter)
+            self.assertNotIn("protocol:", rendered_starter)
+            self.assertIn(cp_path.as_posix(), rendered_starter)
+            self.assertIn("Resume & Verify", rendered_starter)
+            self.assertIn("不继承旧会话的任何代码修改", rendered_starter)
+
+            # Step 5 (New session Resume & Verify): cannot overwrite without explicit takeover; explicit takeover succeeds
+            with self.assertRaises(CheckpointOwnerError):
+                update_checkpoint(cp_path, owner_id="planner-session-new", expected_revision=1, content=cp_body)
+            resumed_queue = store.status(conv_id)
+            self.assertEqual(resumed_queue["history_count"], 1)
+            takeover = update_checkpoint(
+                cp_path, owner_id="planner-session-new", expected_revision=1, content=cp_body, allow_takeover=True
+            )
+            self.assertEqual(takeover["checkpoint_revision"], 2)
+            self.assertEqual(read_checkpoint_metadata(cp_path)["owner_id"], "planner-session-new")
 
     def test_skill_references_and_yaml_templates(self):
         skill_dir = PLUGIN / "skills" / "codex-orchestration"

@@ -20,4 +20,6 @@ description: Antigravity Orchestrator governance, tiered Codex delegation, works
    - Persist disposition/next action **before** calling `ack`; pass explicit `parent_conversation_id` on every queue command (`status`, `wait`, `next`, `ack`, `requeue`, `clear`); never clear unverified `delivered` events or `active_jobs` in routine flow.
    - `.handoff/` checkpoints are written exclusively by the main-worktree Planner/Session Owner using atomic lock + `checkpoint_revision` verification.
 5. **Mandatory Model Visibility**: Report the actual Codex `model`, `reasoning_effort`, and provenance (`execution_metadata` / `dispatch_request` / `fallback_default` / `unknown`) returned at completion—never guess.
-6. Read and follow the `codex-orchestration` skill before planning, dispatching, verifying, or resuming Codex workflows.
+6. **Dual-Skill Routing**:
+   - Load **`codex-orchestration`** for task planning, file ownership, Worktree isolation, Task Handoff, FIFO Queue verification, and main-worktree `.handoff/` Session Checkpoint persistence.
+   - Load **`context-governance`** only when a materially independent deliverable, topic drift, session rename, or Checkpoint Rollover arises; keep minor tangents and related subtasks silent (`CONTINUE`), never call `ConversationService` write APIs without explicit user consent, never call `DeleteConversation`, and never claim UI window switching occurred.
