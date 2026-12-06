@@ -193,15 +193,17 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "codex_handoff_queue",
-        "description": "Inspect a conversation's handoff queue, claim the earliest pending completion, acknowledge an event, or clear the queue.",
+        "description": "Inspect a conversation's handoff queue, claim the earliest pending completion, acknowledge an event, manually requeue a delivered event with audit fields, or clear the queue.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["status", "next", "ack", "clear"]},
+                "action": {"type": "string", "enum": ["status", "next", "ack", "requeue", "clear"]},
                 "parent_conversation_id": {"type": "string"},
                 "event_id": {"type": "string"},
                 "job_ids": {"type": "array", "items": {"type": "string"}},
                 "include_active": {"type": "boolean", "default": False},
+                "requeued_by": {"type": "string"},
+                "requeue_reason": {"type": "string"},
             },
             "required": ["action"],
             "additionalProperties": False,
@@ -492,6 +494,8 @@ def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) ->
             event_id=args.get("event_id"),
             job_ids=args.get("job_ids"),
             include_active=args.get("include_active", False),
+            requeued_by=args.get("requeued_by"),
+            requeue_reason=args.get("requeue_reason"),
         )
     if name in {"codex_manage_threads", "codex_app_threads"}:
         return client.manage_threads(

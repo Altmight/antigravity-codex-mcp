@@ -111,7 +111,7 @@ def _parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
 
-    for name in ("wait", "enqueue", "status", "next", "ack", "clear"):
+    for name in ("wait", "enqueue", "status", "next", "ack", "requeue", "clear"):
         command = commands.add_parser(name)
         command.add_argument("--conversation")
         command.add_argument("--handoff-dir", type=Path)
@@ -131,6 +131,10 @@ def _parse_args(argv):
             command.add_argument("--completed-at-ns", type=int)
         elif name == "ack":
             command.add_argument("--event-id", required=True)
+        elif name == "requeue":
+            command.add_argument("--event-id", required=True)
+            command.add_argument("--requeued-by")
+            command.add_argument("--reason", dest="requeue_reason")
         elif name == "clear":
             command.add_argument("--include-active", action="store_true")
 
@@ -180,6 +184,14 @@ def _run(args):
     elif args.command == "ack":
         result = store.ack_event(conversation, args.event_id)
         message = f"Handoff {args.event_id} acknowledged: {result['acked']}"
+    elif args.command == "requeue":
+        result = store.requeue_event(
+            conversation,
+            args.event_id,
+            requeued_by=args.requeued_by,
+            requeue_reason=args.requeue_reason,
+        )
+        message = f"Handoff {args.event_id} requeued: {result['requeued']} ({result['reason']})"
     elif args.command == "clear":
         result = store.clear_queue(conversation, include_active=args.include_active)
         message = f"Removed {result['queue_removed']} queued events and {result['active_removed']} active jobs."

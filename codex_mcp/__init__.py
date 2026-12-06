@@ -1,6 +1,12 @@
 """Zero-dependency official OpenAI Codex MCP server package."""
 
 from codex_mcp.__version__ import __version__
+from codex_mcp.checkpoint import (
+    CheckpointConflictError,
+    CheckpointOwnerError,
+    read_checkpoint_metadata,
+    update_checkpoint,
+)
 from codex_mcp.client import CodexAppServerClient, _PendingRequest
 from codex_mcp.discovery import (
     _extract_windowsapps_root_from_config,
@@ -21,6 +27,8 @@ from codex_mcp.telemetry import TelemetryStore, _normalize_token_usage
 
 __all__ = [
     "__version__",
+    "CheckpointConflictError",
+    "CheckpointOwnerError",
     "CodexAppServerClient",
     "HandoffQueueStore",
     "TelemetryStore",
@@ -28,4 +36,6 @@ __all__ = [
     "read_codex_defaults",
     "get_git_status_map",
     "compute_git_delta",
+    "read_checkpoint_metadata",
+    "update_checkpoint",
 ]

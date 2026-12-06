@@ -520,6 +520,57 @@ class HandoffQueueStore:
                 "active_count": len(state["active_jobs"]),
             }
 
+    def requeue_event(
+        self,
+        conversation_id: Any,
+        event_id: str,
+        *,
+        requeued_by: str | None = None,
+        requeue_reason: str | None = None,
+    ) -> dict[str, Any]:
+        """Manually return a ``delivered`` event to ``pending`` with audit metadata.
+
+        Strict safety rules:
+        - Requires exact ``conversation_id`` and non-empty ``event_id``.
+        - Only transitions ``delivered -> pending``; ``pending`` returns idempotent no-op.
+        - Acknowledged events in ``history`` are strictly rejected (never re-enqueued).
+        - Runs inside the per-conversation thread + OS file lock so concurrent requeues are atomic.
+        """
+        target_id = "" if event_id is None else str(event_id).strip()
+        if not target_id:
+            raise ValueError("event_id must be a non-empty string")
+        actor = ("" if requeued_by is None else str(requeued_by).strip()) or "manual"
+        reason = ("" if requeue_reason is None else str(requeue_reason).strip()) or "manual_recovery"
+        with self._transaction(conversation_id) as (state, save):
+            for event in state["queue"]:
+                if event.get("event_id") != target_id:
+                    continue
+                if event.get("state") == "pending":
+                    return {"requeued": False, "reason": "already_pending", "event": event}
+                if event.get("state") != "delivered":
+                    return {"requeued": False, "reason": f"invalid_state:{event.get('state')}", "event": event}
+                record = {
+                    "event_id": target_id,
+                    "requeued_by": actor,
+                    "requeue_reason": reason,
+                    "requeued_at": _now_iso(),
+                }
+                event["state"] = "pending"
+                event["delivered_at"] = None
+                event["requeue"] = record
+                history_entries = event.get("requeue_history")
+                if not isinstance(history_entries, list):
+                    history_entries = []
+                    event["requeue_history"] = history_entries
+                history_entries.append(record)
+                state["queue"].sort(key=_event_key)
+                save()
+                return {"requeued": True, "reason": "requeued", "event": event}
+            for event in state["history"]:
+                if event.get("event_id") == target_id:
+                    return {"requeued": False, "reason": "already_acked", "event": event}
+            return {"requeued": False, "reason": "not_found", "event": None}
+
     def ack_event(self, conversation_id: Any, event_id: str) -> dict[str, Any]:
         """Move ``event_id`` from ``queue`` into ``history``."""
         with self._transaction(conversation_id) as (state, save):

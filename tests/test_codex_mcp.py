@@ -172,6 +172,94 @@ class TestCodexDiscoveryAndConfig(unittest.TestCase):
             ])
             self.assertIn("workspace/dirty file.txt", delta["diff_stat"])
             self.assertNotIn("previously-dirty.txt", delta["diff_stat"])
+            self.assertEqual(
+                delta["initial_dirty_files"],
+                ["previously-dirty.txt", "untracked.txt", "workspace/dirty file.txt"],
+            )
+            self.assertEqual(
+                delta["preexisting_dirty_overlap"],
+                ["untracked.txt", "workspace/dirty file.txt"],
+            )
+            self.assertFalse(delta["head_changed"])
+            self.assertEqual(delta["base_commit"], delta["end_commit"])
+
+    def test_git_delta_detects_clean_to_clean_commits_staged_renames_and_large_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def git(*args: str) -> None:
+                subprocess.run(["git", "-C", tmp, *args], check=True, capture_output=True)
+
+            git("init")
+            git("config", "core.autocrlf", "false")
+            git("config", "commit.gpgsign", "false")
+            git("config", "user.email", "test@example.com")
+            git("config", "user.name", "CodexMCP Test")
+
+            (root / "committed.txt").write_bytes(b"v1\n")
+            (root / "old_name.txt").write_bytes(b"rename-body\n")
+            (root / "staged.txt").write_bytes(b"s1\n")
+            (root / "unstaged.txt").write_bytes(b"u1\n")
+            large = root / "large.bin"
+            # > 2 MiB file to verify streaming SHA-1 catches same-size, same-mtime edits
+            payload = bytearray(b"A" * (2 * 1024 * 1024 + 1024))
+            large.write_bytes(payload)
+            git("add", ".")
+            git("commit", "-m", "Base commit")
+
+            # Case 1: Clean-to-clean unauthorized commit must be detected via HEAD drift
+            before_commit = codex_client.get_git_status_map(tmp)
+            (root / "committed.txt").write_bytes(b"v2-committed\n")
+            git("add", "committed.txt")
+            git("commit", "-m", "Unauthorized commit")
+            commit_delta = codex_client.compute_git_delta(tmp, before_commit)
+            self.assertTrue(commit_delta["head_changed"])
+            self.assertNotEqual(commit_delta["base_commit"], commit_delta["end_commit"])
+            self.assertEqual(
+                commit_delta["changed_files"],
+                [{"path": "committed.txt", "status": "committed:M"}],
+            )
+            self.assertIn("committed.txt", commit_delta["diff_stat"])
+
+            # Case 2: Staged, unstaged, untracked, rename source attribution, and >2 MiB same-size edit
+            # Make large.bin pre-existing dirty before snapshot to verify overlap + same-mtime detection
+            payload[0] = ord("B")
+            large.write_bytes(payload)
+            before_mixed = codex_client.get_git_status_map(tmp)
+
+            # Same-size, same-mtime modification in middle of >2 MiB file
+            old_stat = large.stat()
+            payload[1024 * 1024] = ord("Z")
+            large.write_bytes(payload)
+            os.utime(large, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
+
+            # Staged edit
+            (root / "staged.txt").write_bytes(b"s2-staged\n")
+            git("add", "staged.txt")
+
+            # Unstaged edit
+            (root / "unstaged.txt").write_bytes(b"u2-unstaged\n")
+
+            # Untracked new file
+            (root / "brand_new.txt").write_bytes(b"hello\nworld\n")
+
+            # Rename tracked file (must attribute renamed_from="old_name.txt")
+            git("mv", "old_name.txt", "new_name.txt")
+
+            mixed_delta = codex_client.compute_git_delta(tmp, before_mixed)
+            by_path = {item["path"]: item for item in mixed_delta["changed_files"]}
+            self.assertIn("large.bin", by_path)
+            self.assertIn("staged.txt", by_path)
+            self.assertIn("unstaged.txt", by_path)
+            self.assertIn("brand_new.txt", by_path)
+            self.assertIn("new_name.txt", by_path)
+            self.assertEqual(by_path["new_name.txt"].get("renamed_from"), "old_name.txt")
+            self.assertEqual(mixed_delta["preexisting_dirty_overlap"], ["large.bin"])
+            self.assertIn("[staged]", mixed_delta["diff_stat"])
+            self.assertIn("[untracked]", mixed_delta["diff_stat"])
+            self.assertIn("staged.txt", mixed_delta["diff_stat"])
+            self.assertIn("unstaged.txt", mixed_delta["diff_stat"])
+            self.assertIn("brand_new.txt", mixed_delta["diff_stat"])
 
 
 class TestTelemetryStore(unittest.TestCase):

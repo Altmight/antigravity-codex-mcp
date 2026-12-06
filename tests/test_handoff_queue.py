@@ -10,7 +10,14 @@ import time
 import unittest
 from unittest import mock
 
-from codex_mcp import CodexAppServerClient, HandoffQueueStore
+from codex_mcp import (
+    CheckpointConflictError,
+    CheckpointOwnerError,
+    CodexAppServerClient,
+    HandoffQueueStore,
+    read_checkpoint_metadata,
+    update_checkpoint,
+)
 from codex_mcp.handoff_queue import queue_file_path
 import run_server
 
@@ -232,6 +239,167 @@ else:
         self.assertEqual(self.store.status("parent")["pending_queue"], [event])
         self.assertEqual(list((self.root / "queues").glob("*.tmp")), [])
 
+    def test_requeue_safety_rules_isolation_and_audit_fields(self):
+        event_a = self.store.enqueue_completion("conv-a", job_id="job-a", status="completed", completed_at_ns=100)
+        event_b = self.store.enqueue_completion("conv-b", job_id="job-b", status="completed", completed_at_ns=100)
+
+        # 1. pending event cannot be duplicated or mutated by requeue
+        pending_res = self.store.requeue_event("conv-a", event_a["event_id"], requeued_by="p1", requeue_reason="noop")
+        self.assertFalse(pending_res["requeued"])
+        self.assertEqual(pending_res["reason"], "already_pending")
+        self.assertEqual(self.store.status("conv-a")["pending_count"], 1)
+
+        # Claim both events
+        claimed_a = self.store.claim_next("conv-a")["event"]
+        claimed_b = self.store.claim_next("conv-b")["event"]
+        self.assertEqual(claimed_a["state"], "delivered")
+        self.assertEqual(claimed_b["state"], "delivered")
+
+        # 5. Cross-conversation isolation: conv-b cannot requeue conv-a's event
+        cross = self.store.requeue_event("conv-b", claimed_a["event_id"], requeued_by="p2", requeue_reason="wrong_conv")
+        self.assertFalse(cross["requeued"])
+        self.assertEqual(cross["reason"], "not_found")
+        self.assertEqual(self.store.status("conv-a")["delivered_count"], 1)
+
+        # 2. delivered event can be requeued by exact event_id + conversation_id with audit metadata
+        requeued = self.store.requeue_event(
+            "conv-a",
+            claimed_a["event_id"],
+            requeued_by="planner-session-002",
+            requeue_reason="previous_claimant_confirmed_terminated",
+        )
+        self.assertTrue(requeued["requeued"])
+        self.assertEqual(requeued["reason"], "requeued")
+        self.assertEqual(requeued["event"]["state"], "pending")
+        self.assertIsNone(requeued["event"]["delivered_at"])
+        self.assertEqual(requeued["event"]["seq"], event_a["seq"])
+        self.assertEqual(requeued["event"]["requeue"]["requeued_by"], "planner-session-002")
+        self.assertEqual(requeued["event"]["requeue"]["requeue_reason"], "previous_claimant_confirmed_terminated")
+        self.assertTrue(requeued["event"]["requeue"]["requeued_at"])
+        self.assertEqual(len(requeued["event"]["requeue_history"]), 1)
+
+        # 4. Repeated requeue is idempotent and does not duplicate events or bump seq
+        repeat = self.store.requeue_event(
+            "conv-a",
+            claimed_a["event_id"],
+            requeued_by="planner-session-002",
+            requeue_reason="duplicate_call",
+        )
+        self.assertFalse(repeat["requeued"])
+        self.assertEqual(repeat["reason"], "already_pending")
+        self.assertEqual(self.store.status("conv-a")["pending_count"], 1)
+        self.assertEqual(len(repeat["event"]["requeue_history"]), 1)
+
+        # Re-claim and ack conv-a, then verify acked events are strictly rejected
+        reclaimed = self.store.claim_next("conv-a")["event"]
+        self.assertEqual(reclaimed["event_id"], event_a["event_id"])
+        self.assertTrue(self.store.ack_event("conv-a", event_a["event_id"])["acked"])
+
+        # 3. Already acked event cannot be requeued
+        acked_res = self.store.requeue_event("conv-a", event_a["event_id"], requeued_by="p3", requeue_reason="too_late")
+        self.assertFalse(acked_res["requeued"])
+        self.assertEqual(acked_res["reason"], "already_acked")
+        self.assertEqual(self.store.status("conv-a")["pending_count"], 0)
+        self.assertEqual(self.store.status("conv-b")["delivered_count"], 1)
+
+    def test_concurrent_requeue_on_same_delivered_event_is_atomic(self):
+        event = self.store.enqueue_completion("race", job_id="job-race", status="completed", completed_at_ns=10)
+        self.store.claim_next("race")
+        barrier = threading.Barrier(6)
+
+        def worker(idx: int):
+            store = HandoffQueueStore(self.root)
+            barrier.wait(timeout=5)
+            return store.requeue_event(
+                "race",
+                event["event_id"],
+                requeued_by=f"planner-{idx}",
+                requeue_reason="confirmed_terminated",
+            )
+
+        with ThreadPoolExecutor(max_workers=6) as executor:
+            results = list(executor.map(worker, range(6)))
+
+        succeeded = [res for res in results if res["requeued"]]
+        already = [res for res in results if not res["requeued"] and res["reason"] == "already_pending"]
+        self.assertEqual(len(succeeded), 1)
+        self.assertEqual(len(already), 5)
+        status = self.store.status("race")
+        self.assertEqual(status["pending_count"], 1)
+        self.assertEqual(status["delivered_count"], 0)
+        self.assertEqual(len(status["pending_queue"][0]["requeue_history"]), 1)
+
+    def test_concurrent_checkpoint_updates_allow_only_one_writer_and_force_merge(self):
+        checkpoint = self.root / ".handoff" / "handoff.md"
+        base_template = (
+            "```yaml\n"
+            "schema_version: 1\n"
+            "protocol: session-checkpoint\n"
+            "tier: 1\n"
+            "session_owner:\n"
+            "  owner_id: planner-a\n"
+            "  checkpoint_revision: 1\n"
+            '  updated_at: "2026-12-06T00:00:00Z"\n'
+            "```\n\n"
+            "# Session Checkpoint\n"
+            "State: {note}\n"
+        )
+        created = update_checkpoint(
+            checkpoint,
+            owner_id="planner-a",
+            expected_revision=0,
+            content=base_template.format(note="init"),
+        )
+        self.assertEqual(created["checkpoint_revision"], 1)
+
+        # Non-owner without allow_takeover is rejected
+        with self.assertRaises(CheckpointOwnerError):
+            update_checkpoint(
+                checkpoint,
+                owner_id="planner-b",
+                expected_revision=1,
+                content=base_template.format(note="unauthorized"),
+            )
+
+        # Two Planners concurrently read revision=1 and race to update with takeover enabled
+        barrier = threading.Barrier(2)
+
+        def concurrent_writer(owner: str):
+            meta = read_checkpoint_metadata(checkpoint)
+            self.assertEqual(meta["checkpoint_revision"], 1)
+            barrier.wait(timeout=5)
+            try:
+                res = update_checkpoint(
+                    checkpoint,
+                    owner_id=owner,
+                    expected_revision=meta["checkpoint_revision"],
+                    content=base_template.format(note=f"by-{owner}"),
+                    allow_takeover=True,
+                )
+                return ("ok", res)
+            except CheckpointConflictError as exc:
+                return ("conflict", str(exc))
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            outcomes = list(executor.map(concurrent_writer, ["planner-a", "planner-b"]))
+
+        statuses = sorted(item[0] for item in outcomes)
+        self.assertEqual(statuses, ["conflict", "ok"])
+        after_race = read_checkpoint_metadata(checkpoint)
+        self.assertEqual(after_race["checkpoint_revision"], 2)
+
+        # Losing planner re-reads revision=2 and merges cleanly to revision=3
+        loser = "planner-a" if after_race["owner_id"] == "planner-b" else "planner-b"
+        merged = update_checkpoint(
+            checkpoint,
+            owner_id=loser,
+            expected_revision=after_race["checkpoint_revision"],
+            content=base_template.format(note="merged"),
+            allow_takeover=True,
+        )
+        self.assertEqual(merged["checkpoint_revision"], 3)
+        self.assertEqual(read_checkpoint_metadata(checkpoint)["owner_id"], loser)
+
 
 class TestHandoffClientAndMcp(unittest.TestCase):
     def setUp(self):
@@ -387,7 +555,7 @@ class TestHandoffClientAndMcp(unittest.TestCase):
     def test_mcp_tools_list_and_call(self):
         listed = run_server.handle_message(self.client, {"method": "tools/list"})["tools"]
         schemas = {tool["name"]: tool["inputSchema"]["properties"] for tool in listed}
-        self.assertEqual(schemas["codex_handoff_queue"]["action"]["enum"], ["status", "next", "ack", "clear"])
+        self.assertEqual(schemas["codex_handoff_queue"]["action"]["enum"], ["status", "next", "ack", "requeue", "clear"])
         self.assertTrue(schemas["codex_start_task"]["handoff_callback"]["default"])
 
         def call(action, **kwargs):
@@ -413,6 +581,16 @@ class TestHandoffClientAndMcp(unittest.TestCase):
         self.assertIsNone(call("next", job_ids=["unrelated"])["structuredContent"]["event"])
         event = call("next", job_ids=[started["job_id"]])["structuredContent"]["event"]
         self.assertEqual(event["agent_label"], "mcp-agent")
+        self.assertTrue(call("requeue")["isError"])
+        requeued = call(
+            "requeue",
+            event_id=event["event_id"],
+            requeued_by="planner-mcp",
+            requeue_reason="confirmed_terminated",
+        )["structuredContent"]
+        self.assertTrue(requeued["requeued"])
+        self.assertEqual(requeued["pending_count"], 1)
+        event = call("next", job_ids=[started["job_id"]])["structuredContent"]["event"]
         self.assertTrue(call("ack")["isError"])
         self.assertTrue(call("ack", event_id=event["event_id"])["structuredContent"]["acked"])
         self.client.handoff_queue.register_active("mcp", "active")

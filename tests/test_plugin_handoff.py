@@ -227,9 +227,20 @@ class TestPluginHandoff(unittest.TestCase):
         self.assertEqual(selected["event"]["event_id"], late["event_id"])
         self.assertEqual(selected["event"]["state"], "delivered")
         self.assertEqual(selected["remaining_pending"], 1)
+        requeued = self._cli(
+            "requeue", "--conversation", "parent", "--event-id", late["event_id"],
+            "--requeued-by", "planner-cli", "--reason", "confirmed_terminated",
+        )
+        self.assertTrue(requeued["requeued"])
+        self.assertEqual(requeued["event"]["requeue"]["requeued_by"], "planner-cli")
+        selected = self._cli("next", "--conversation", "parent", "--jobs", "other, late")
+        self.assertEqual(selected["event"]["event_id"], late["event_id"])
         ack_args = ("ack", "--conversation", "parent", "--event-id", late["event_id"])
         self.assertTrue(self._cli(*ack_args)["acked"])
         self.assertFalse(self._cli(*ack_args)["acked"])
+        acked_requeue = self._cli("requeue", "--conversation", "parent", "--event-id", late["event_id"])
+        self.assertFalse(acked_requeue["requeued"])
+        self.assertEqual(acked_requeue["reason"], "already_acked")
 
         self.assertEqual(self._cli("clear", "--conversation", "parent"), {"queue_removed": 1, "active_removed": 0})
         status = self._cli("status", "--conversation", "parent")

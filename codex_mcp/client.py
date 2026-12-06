@@ -1049,6 +1049,8 @@ class CodexAppServerClient:
         event_id: str | None = None,
         job_ids: list[str] | None = None,
         include_active: bool = False,
+        requeued_by: str | None = None,
+        requeue_reason: str | None = None,
     ) -> dict[str, Any]:
         store = self.handoff_queue
         if action == "status":
@@ -1059,11 +1061,20 @@ class CodexAppServerClient:
             if not event_id:
                 raise ValueError("event_id is required for the ack action.")
             result = store.ack_event(parent_conversation_id, event_id)
+        elif action == "requeue":
+            if not event_id:
+                raise ValueError("event_id is required for the requeue action.")
+            result = store.requeue_event(
+                parent_conversation_id,
+                event_id,
+                requeued_by=requeued_by,
+                requeue_reason=requeue_reason,
+            )
         elif action == "clear":
             result = store.clear_queue(parent_conversation_id, include_active)
         else:
             raise ValueError(f"Unknown handoff queue action: {action}")
-        if action in {"ack", "clear"}:
+        if action in {"ack", "requeue", "clear"}:
             counts = store.status(parent_conversation_id)
             result.update(pending_count=counts["pending_count"], active_count=counts["active_count"])
         return {"action": action, **result}
