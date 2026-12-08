@@ -28,7 +28,7 @@ related_tasks:
 - `[OBSERVED]` <Concise snapshot of current progress.>
 
 ## 3. Completed Work
-- `[VERIFIED]` `TASK-001` (`ACCEPTED`, `commit:<sha>`): <deliverable + test evidence>
+- `[VERIFIED]` `TASK-001` (`ACCEPTED`, `commit:<sha>`, `thread:<id>`, `workstream:<slug>`, `worktree:<path>`, `cwd:<path>`, `sandbox:<mode>`, `model:<model>/<effort>`): <deliverable + test evidence>
 
 ## 4. Active Work
 - `[OBSERVED]` `TASK-002` (`rev:1`, `attempt:1`, `thread:<id>`, `job:<id>`, `event:<id-or-none>`, `worktree:<path>`, `ownership:<paths>`): <status>

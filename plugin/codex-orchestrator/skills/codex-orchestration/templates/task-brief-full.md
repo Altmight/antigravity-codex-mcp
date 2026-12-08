@@ -5,7 +5,7 @@ depth: full
 task_id: TASK-XXX
 revision: 1
 attempt: 1
-thread_id: none # none for new task; reuse only when cwd & sandbox are unchanged on rework
+thread_id: none # authoritative thread_id for REUSE_THREAD (sequential same workstream/cwd/sandbox/worktree/model), or none for NEW_THREAD
 cwd: <absolute-path>
 sandbox: workspace-write
 base_commit: <git-head-sha-or-non-git>
@@ -24,6 +24,7 @@ worktree_isolated: true
 - Read-only references: `<path/to/ref1>`
 
 ## 3. Ownership (Single Source of Truth)
+> **Thread Reuse Authorization Notice (Mandatory when `thread_id != none`)**: Previous task authorization is revoked. This Task Brief supersedes all previous task scopes and permissions in this thread. Only the current Ownership declaration authorizes file modifications.
 - Writable (Exclusive):
   - `<path/to/file1>`
 - Strictly Forbidden:

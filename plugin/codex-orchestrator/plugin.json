@@ -1,7 +1,7 @@
 {
   "name": "codex-orchestrator",
   "displayName": "Codex Orchestrator",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Delegate coding, review, and multi-subagent tasks to local Codex via CodexMCP with automatic callback wakeup and chronological FIFO handoff queuing.",
   "logo": "assets/logo.svg",
   "author": "Altmight",

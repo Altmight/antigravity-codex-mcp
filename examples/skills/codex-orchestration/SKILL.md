@@ -20,7 +20,7 @@ description: Playbook for Antigravity Orchestrator (Planner & Executor) governin
 ## 3. 工作区隔离、线程边界与全量核验
 - 写任务默认要求**干净 Git Worktree**；若脏或并行写，默认创建独立 Git Worktree。
 - `codex_cancel_task` 返回 `cancelled` 不等于旧 Worker 退出；无法可靠确认退出时禁止同 Worktree 接管，改用新 Worktree。
-- 仅当 `cwd` 与 `sandbox` 完全不变且同任务返工时复用 `thread_id`；边界改变或独立 Read-only Reviewer 必须开新线程。
+- **Thread 生命周期与复用（V1.1）**：`task_id` ≠ `thread_id` ≠ `worktree`。同项目、同工作流、同 `cwd`/`sandbox`/Worktree/兼容模型配置且前序任务干净终态时默认 `REUSE_THREAD`（`thread_id` 仅取自已验收 `Task Return`/`Dispatch Receipt` 或权威 `Session Checkpoint` 的 `Completed Work`，禁止猜测）；并行写、跨项目、边界/模型不兼容变化或独立 Reviewer 强制 `NEW_THREAD`；不确定时 `ASK_USER`。若 `thread/resume` 失败（同步报错或异步任务开跑前失败），核验零改动并落盘/`ack` 失败事件后安全降级为 `NEW_THREAD` + 完整 Brief。复用 Thread 绝不继承旧任务授权，每次必须签发新 `Task Brief` 声明旧授权失效并重跑 Preflight；仅开新 Thread 不替代 Git Worktree 隔离。
 - **返回 ≠ 验收**：核验 `HEAD` vs `base_commit`、`git status --porcelain -uall`、`git diff` + `git diff --cached` 与本地测试；先落盘处置再 `ack`。
 
 ## 4. 异步回调唤醒、显式会话 ID 与安全 `requeue`

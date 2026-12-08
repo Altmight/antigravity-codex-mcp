@@ -42,7 +42,7 @@ class TestPluginArtifacts(unittest.TestCase):
         self.assertEqual(manifest, {
             "name": "codex-orchestrator",
             "displayName": "Codex Orchestrator",
-            "version": "1.0.0",
+            "version": "1.1.0",
             "description": (
                 "Delegate coding, review, and multi-subagent tasks to local Codex via "
                 "CodexMCP with automatic callback wakeup and chronological FIFO handoff queuing."
@@ -90,6 +90,8 @@ class TestPluginArtifacts(unittest.TestCase):
             "ConversationService",
             "DeleteConversation",
             "CONTINUE",
+            "sequential same-workstream",
+            "never substitutes for Git Worktree isolation",
         ):
             self.assertIn(token, content, f"AGENTS.md missing dual-skill routing token {token!r}")
         # Must remain a lightweight router, NOT duplicate full 5-dimension evaluation tables
@@ -241,6 +243,95 @@ class TestPluginArtifacts(unittest.TestCase):
                 self.assertIn(token, yaml_block, f"{name} missing YAML field {token!r}")
             if name.startswith("task-brief-"):
                 self.assertNotIn("job_id: pending", yaml_block)
+                self.assertIn(
+                    "Previous task authorization is revoked. This Task Brief supersedes all previous task scopes "
+                    "and permissions in this thread. Only the current Ownership declaration authorizes file modifications.",
+                    text,
+                )
+
+    def test_v1_1_thread_lifecycle_contracts_and_isolation_guards(self):
+        skill_dir = PLUGIN / "skills" / "codex-orchestration"
+        task_boundary = (skill_dir / "references" / "task-boundary.md").read_text(encoding="utf-8")
+        session_boundary = (skill_dir / "references" / "session-boundary.md").read_text(encoding="utf-8")
+        checkpoint_tpl = (skill_dir / "templates" / "session-checkpoint.md").read_text(encoding="utf-8")
+        compact_tpl = (skill_dir / "templates" / "task-brief-compact.md").read_text(encoding="utf-8")
+
+        # 1. Three-state routing, decoupling, zero permission inheritance, authoritative lookup, Worktree separation
+        for token in (
+            "Codex Thread Lifecycle & Reuse",
+            "REUSE_THREAD",
+            "NEW_THREAD",
+            "ASK_USER",
+            "Previous task authorization is revoked.",
+            "Authoritative `thread_id` Lookup",
+            "Thread isolation NEVER replaces Git Worktree isolation",
+            "incompatible_model_or_reasoning_change",
+            "previous_thread_unavailable",
+            "Completed Work",
+        ):
+            self.assertIn(token, task_boundary, f"task-boundary.md missing V1.1 contract token {token!r}")
+        self.assertIn("async `thread/resume` failure", session_boundary)
+        self.assertIn("prior task authorizations in the thread are treated as revoked", session_boundary)
+        completed_work_section = checkpoint_tpl.split("## 3. Completed Work", 1)[1].split("## 4.", 1)[0]
+        for cp_token in ("thread:<id>", "workstream:<slug>", "worktree:<path>", "cwd:<path>", "sandbox:<mode>", "model:<model>/<effort>"):
+            self.assertIn(cp_token, completed_work_section, f"Completed Work missing cross-session reuse field {cp_token!r}")
+
+        # 2. Active/unterminated or unconfirmed-cancel prior task blocks same-Worktree dispatch even with a brand-new Thread
+        def check_worktree_dispatch_gate(store_obj: HandoffQueueStore, conversation_id: str, target_cwd: str, unconfirmed_cancelled_cwds: set[str]) -> str:
+            status = store_obj.status(conversation_id)
+            active_cwds = {job["cwd"] for job in status["active_jobs"].values()}
+            if target_cwd in active_cwds or target_cwd in unconfirmed_cancelled_cwds:
+                return "BLOCKED_WORKTREE_NOT_SAFE"
+            return "ALLOW_DISPATCH"
+
+        with TemporaryDirectory() as tmp:
+            store = HandoffQueueStore(Path(tmp) / "queue")
+            conv_id = "conv-v1-1-guard"
+            main_wt = r"D:\MV_HALCON\mini_measure"
+            parallel_wt = r"D:\MV_HALCON\mini_measure-wt-parallel"
+            store.register_active(conv_id, "job-halcon-1", agent_label="TASK-001-r1-a1-kl", cwd=main_wt)
+
+            # Active worker on main_wt blocks same-worktree dispatch even when requesting a fresh Thread
+            self.assertEqual(check_worktree_dispatch_gate(store, conv_id, main_wt, set()), "BLOCKED_WORKTREE_NOT_SAFE")
+            # Parallel isolated Git worktree is allowed with its own NEW_THREAD
+            self.assertEqual(check_worktree_dispatch_gate(store, conv_id, parallel_wt, set()), "ALLOW_DISPATCH")
+
+            # Cancelled worker without reliable termination proof STILL blocks same-worktree takeover
+            evt_cancel = store.enqueue_completion(
+                conv_id, job_id="job-halcon-1", status="cancelled", thread_id="th-halcon-A", cwd=main_wt, summary="cancelled"
+            )
+            store.claim_next(conv_id)
+            store.ack_event(conv_id, evt_cancel["event_id"])
+            self.assertEqual(check_worktree_dispatch_gate(store, conv_id, main_wt, {main_wt}), "BLOCKED_WORKTREE_NOT_SAFE")
+            self.assertEqual(check_worktree_dispatch_gate(store, conv_id, parallel_wt, {main_wt}), "ALLOW_DISPATCH")
+
+            # Cleanly completed & verified task on parallel_wt unlocks sequential reuse on parallel_wt
+            store.register_active(conv_id, "job-halcon-2", agent_label="TASK-001-r1-a2-kl", cwd=parallel_wt)
+            evt_ok = store.enqueue_completion(
+                conv_id, job_id="job-halcon-2", status="completed", thread_id="th-halcon-B", cwd=parallel_wt, summary="KL done"
+            )
+            claimed = store.claim_next(conv_id)["event"]
+            self.assertEqual(claimed["thread_id"], "th-halcon-B")
+            self.assertTrue(store.ack_event(conv_id, evt_ok["event_id"])["acked"])
+            self.assertEqual(check_worktree_dispatch_gate(store, conv_id, parallel_wt, {main_wt}), "ALLOW_DISPATCH")
+
+        # 3. Reused Thread revokes old task authorization (TASK-001 auth/token.py) and Preflight blocks writes outside TASK-002 Ownership
+        brief_task_002 = (
+            compact_tpl
+            .replace("task_id: TASK-XXX", "task_id: TASK-002")
+            .replace("thread_id: none", "thread_id: th-halcon-B", 1)
+            .replace("<path/to/file1>", "auth/refresh.py")
+            .replace("<path/to/test_file>", "tests/test_refresh.py")
+        )
+        self.assertIn("Previous task authorization is revoked.", brief_task_002)
+        ownership_section = brief_task_002.split("## 3. Ownership", 1)[1].split("## 4.", 1)[0]
+        writable_block = ownership_section.split("- Writable (Exclusive):", 1)[1].split("- Strictly Forbidden:", 1)[0]
+        writable_paths = {line.strip().lstrip("- ").strip("`") for line in writable_block.splitlines() if line.strip().startswith("-")}
+        self.assertEqual(writable_paths, {"auth/refresh.py", "tests/test_refresh.py"})
+        # Preflight check on reused thread MUST allow current Ownership and block revoked TASK-001 file
+        self.assertIn("auth/refresh.py", writable_paths)
+        self.assertNotIn("auth/token.py", writable_paths)
+        self.assertIn("Preflight Gate", brief_task_002)
 
     def test_context_governance_skill_artifacts_and_non_protocol_templates(self):
         skill_dir = PLUGIN / "skills" / "context-governance"

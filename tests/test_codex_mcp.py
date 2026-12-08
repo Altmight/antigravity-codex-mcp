@@ -585,6 +585,108 @@ class TestAppServerClient(unittest.TestCase):
         snap = self.client.get_telemetry(limit=5)
         self.assertEqual(snap["quota"]["primary"]["remaining_percent"], 90)
 
+    def test_v1_1_thread_reuse_and_isolation_routing_behaviors(self) -> None:
+        calls: list[tuple[str, dict]] = []
+        seq = {"n": 0}
+        self.client.handoff_queue = codex_mcp_client.HandoffQueueStore(Path(self.tmp) / "handoff_queue")
+
+        def fake_request(method: str, params: dict, *, timeout_sec: float = 20.0) -> dict:
+            calls.append((method, dict(params)))
+            if method == "thread/start":
+                seq["n"] += 1
+                tid = f"th-{seq['n']}"
+                return {
+                    "thread": {"id": tid},
+                    "model": params.get("model") or "gpt-6.2-sol",
+                    "reasoningEffort": (params.get("config") or {}).get("model_reasoning_effort") or "medium",
+                    "modelProvider": "openai",
+                    "sandbox": {"type": params.get("sandbox") or "workspace-write"},
+                    "cwd": params.get("cwd"),
+                }
+            if method == "thread/resume":
+                raise RuntimeError("thread expired on server")
+            if method == "turn/start":
+                tid = params["threadId"]
+                q = self.client._thread_queues[tid]
+                q.put({"method": "item/completed", "params": {"turnId": "t-ok", "item": {"type": "agentMessage", "phase": "final_answer", "text": "ok"}}})
+                q.put({"method": "turn/completed", "params": {"turnId": "t-ok", "turn": {"id": "t-ok", "status": "completed"}}})
+                return {"turn": {"id": "t-ok"}}
+            raise AssertionError(f"Unexpected RPC method: {method}")
+
+        with (
+            mock.patch.object(self.client, "_request", side_effect=fake_request),
+            mock.patch.object(self.client, "ensure_started"),
+        ):
+            # 1. Same-project sequential tasks (TASK-001 -> TASK-002): reuse Thread without duplicate thread/start
+            r1 = self.client.run_task(
+                prompt="TASK-001", cwd=self.tmp, sandbox="workspace-write", model="gpt-6.2-sol", reasoning_effort="medium"
+            )
+            r2 = self.client.run_task(
+                prompt="TASK-002", cwd=self.tmp, sandbox="workspace-write", model="gpt-6.2-sol", reasoning_effort="medium", thread_id=r1["thread_id"]
+            )
+            self.assertEqual((r1["thread_id"], r2["thread_id"]), ("th-1", "th-1"))
+            self.assertEqual(sum(1 for m, _ in calls if m == "thread/start"), 1)
+
+            # 2. Different project -> NEW_THREAD (thread_id=None) allocates distinct Thread
+            other_dir = Path(self.tmp) / "other_project"
+            other_dir.mkdir()
+            r_other = self.client.run_task(
+                prompt="TASK-101", cwd=str(other_dir), sandbox="workspace-write", model="gpt-6.2-sol", reasoning_effort="medium"
+            )
+            self.assertNotEqual(r_other["thread_id"], r1["thread_id"])
+
+            # 3. Same project, different isolated Worktree for parallel write -> NEW_THREAD
+            wt_dir = Path(self.tmp) / "wt_parallel"
+            wt_dir.mkdir()
+            r_wt = self.client.run_task(
+                prompt="TASK-002-WT", cwd=str(wt_dir), sandbox="workspace-write", model="gpt-6.2-sol", reasoning_effort="medium"
+            )
+            self.assertNotIn(r_wt["thread_id"], {r1["thread_id"], r_other["thread_id"]})
+
+            # 4. Incompatible model/reasoning change: NEW_THREAD starts fresh thread with new model & effort config
+            r_upgrade = self.client.run_task(
+                prompt="TASK-003-ARCH", cwd=self.tmp, sandbox="workspace-write", model="gpt-6.2-astra", reasoning_effort="high"
+            )
+            self.assertNotEqual(r_upgrade["thread_id"], r1["thread_id"])
+            start_params_for_upgrade = [p for m, p in calls if m == "thread/start"][-1]
+            self.assertEqual(start_params_for_upgrade["model"], "gpt-6.2-astra")
+            self.assertEqual(start_params_for_upgrade["config"]["model_reasoning_effort"], "high")
+            turn_params_for_upgrade = [p for m, p in calls if m == "turn/start"][-1]
+            self.assertEqual((turn_params_for_upgrade["model"], turn_params_for_upgrade["effort"]), ("gpt-6.2-astra", "high"))
+
+            # 5. Async start_task thread/resume failure -> reports failed via job_status & FIFO event (zero turn/start), then NEW_THREAD fallback succeeds
+            turns_before = sum(1 for m, _ in calls if m == "turn/start")
+            conv_id = "conv-resume-fallback"
+            started_stale = self.client.start_task(
+                prompt="TASK-004-RESUME",
+                cwd=self.tmp,
+                sandbox="workspace-write",
+                model="gpt-6.2-sol",
+                reasoning_effort="medium",
+                thread_id="th-stale",
+                handoff_callback=True,
+                parent_conversation_id=conv_id,
+            )
+            self.assertEqual(started_stale["status"], "running")
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                st = self.client.task_status(started_stale["job_id"])
+                if st["status"] != "running":
+                    break
+                time.sleep(0.02)
+            self.assertEqual(st["status"], "failed")
+            self.assertIn("could not be resumed", st["error"])
+            self.assertEqual(sum(1 for m, _ in calls if m == "turn/start"), turns_before)
+            claimed_fail = self.client.handoff_queue.claim_next(conv_id)["event"]
+            self.assertEqual(claimed_fail["status"], "failed")
+            self.assertTrue(self.client.handoff_queue.ack_event(conv_id, claimed_fail["event_id"])["acked"])
+
+            # Fallback to NEW_THREAD succeeds cleanly on a brand-new thread
+            r_fallback = self.client.run_task(
+                prompt="TASK-004-FALLBACK", cwd=self.tmp, sandbox="workspace-write", model="gpt-6.2-sol", reasoning_effort="medium"
+            )
+            self.assertNotIn(r_fallback["thread_id"], {r1["thread_id"], r_other["thread_id"], r_wt["thread_id"], r_upgrade["thread_id"]})
+
 
 class TestMcpFramingAndApps(unittest.TestCase):
     def test_initialize_tools_and_resources(self) -> None:

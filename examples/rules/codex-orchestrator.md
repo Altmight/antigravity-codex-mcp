@@ -14,7 +14,7 @@ description: Antigravity Orchestrator governance, tiered Codex delegation, works
 3. **Workspace, Ownership & Thread Safety**:
    - Write tasks require a **clean Git worktree** by default; if dirty or running parallel writes, use an isolated Git worktree.
    - Never edit files currently owned by an active Codex task. `codex_cancel_task` returning `cancelled` does **not** guarantee worker exit—without reliable termination proof, use a fresh Git worktree instead of taking over the same one.
-   - Reuse `thread_id` only for same-task rework with unchanged `cwd` and `sandbox`; open a fresh thread on any boundary change or for every independent read-only reviewer.
+   - Reuse an authoritative `thread_id` by default for sequential same-workstream tasks only when `cwd`, `sandbox`, worktree, and model config are unchanged and the prior task is cleanly terminal; reusing a thread **never** inherits prior authorization (always issue a fresh `Task Brief` revoking prior scope). Open a fresh thread for parallel work, boundary/model changes, or independent reviewers; a fresh thread never substitutes for Git Worktree isolation.
 4. **Verification, Queue Discipline & Persistence**:
    - Returning a task is **not** acceptance: verify `HEAD` vs `base_commit`, `git status --porcelain -uall`, `git diff`, `git diff --cached`, and local tests before accepting.
    - Persist disposition/next action **before** calling `ack`; pass explicit `parent_conversation_id` on every queue command (`status`, `wait`, `next`, `ack`, `requeue`, `clear`); never clear unverified `delivered` events or `active_jobs` in routine flow.

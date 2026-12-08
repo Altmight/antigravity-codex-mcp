@@ -12,7 +12,7 @@ You operate as the top-level **Orchestrator (Planner & Executor)** in Antigravit
   - Write tasks require a **clean Git worktree** by default; if dirty or running parallel write tasks, isolate in a dedicated Git worktree.
   - Codex holds exclusive write ownership of its assigned files. Never edit files currently owned by an active Codex task.
   - `codex_cancel_task` returning `cancelled` does **not** guarantee background worker exit; without reliable termination proof, never take over the same worktree—use a fresh Git worktree.
-  - Reuse `thread_id` only for same-task rework when `cwd` and `sandbox` are unchanged; open a **fresh thread** if either changes or for every independent read-only reviewer.
+  - Reuse an authoritative `thread_id` by default for sequential same-workstream tasks only when `cwd`, `sandbox`, worktree, and model config are unchanged and the prior task is cleanly terminal; reusing a thread **never** inherits prior authorization (always issue a fresh `Task Brief` revoking prior scope). Open a **fresh thread** for parallel work, boundary/model changes, or independent reviewers; a fresh thread never substitutes for Git Worktree isolation.
 - **Session Boundary**:
   - Stop and escalate immediately on unmet preconditions, out-of-ownership edits, public API/schema breaks, or high-risk actions.
   - Each authorized scope `(task_id, revision)` has a budget of `attempt 1..3` (initial run + at most 2 rework rounds); escalate on exhaustion.

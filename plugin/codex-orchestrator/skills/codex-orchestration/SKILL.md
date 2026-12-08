@@ -11,7 +11,7 @@ description: Playbook for Antigravity Orchestrator (Planner & Executor) governin
 
 | 场景 | 按需读取文档 | 对应模板 |
 | :--- | :--- | :--- |
-| 划分委派范围、文件所有权、脏工作区与线程边界 | `references/task-boundary.md` | `templates/task-brief-compact.md` / `templates/task-brief-full.md` |
+| 划分委派范围、文件所有权、脏工作区与 Thread 复用路由 | `references/task-boundary.md` | `templates/task-brief-compact.md` / `templates/task-brief-full.md` |
 | 定义停止点、Preflight Gate、11 态转移与异常分支 | `references/session-boundary.md` | `templates/escalation-report.md` |
 | 四协议字段、YAML Schema、4 态队列与安全 `requeue` | `references/handoff-protocol.md` | `templates/task-return.md` |
 | Compact/Full 路由、风险索权与独立 Read-only Reviewer | `references/handoff-routing.md` | — |
@@ -50,7 +50,8 @@ description: Playbook for Antigravity Orchestrator (Planner & Executor) governin
 - **所有权与线程铁律**：
   1. 写任务默认要求**干净 Git Worktree**；若目标目录有脏文件或需并行写，默认创建独立 Git Worktree。
   2. `codex_cancel_task` 返回 `cancelled` 不等于旧 Worker 已退出；无法可靠确认旧 Worker 退出时，**严禁同 Worktree 接管，必须切换新 Worktree**。
-  3. 仅当 `cwd` 与 `sandbox` 完全不变且同 `task_id` 返工时复用 `thread_id`；边界变更或独立 Reviewer **必须开新线程**。
+  3. **三概念解耦与 Thread 路由（V1.1）**：`task_id`（任务身份与授权）≠ `thread_id`（对话上下文）≠ `worktree`（物理写入隔离）。同项目、同工作流、同 `cwd` / `sandbox` / Worktree / 兼容模型配置且前序任务干净终态时，默认 `REUSE_THREAD`（`thread_id` 仅从当前会话已验收 `Task Return` / `Dispatch Receipt` 或权威 `Session Checkpoint` 的 `Completed Work` 查找，严禁猜测）；并行任务、跨项目、边界/模型不兼容变化、上下文污染或独立 Reviewer 强制 `NEW_THREAD`；不确定时 `ASK_USER`。
+  4. **权限不继承与隔离边界**：复用 Thread **绝不继承**旧任务的 `Task Brief`、文件所有权或 `attempt` 预算——每个新 `task_id` 必须签发新 Brief、显式声明旧授权失效、重新声明 Ownership 并重跑 Preflight Gate；**仅开新 Thread 不构成安全隔离**，并行写或旧 Worker 未确认终止时仍须使用独立 Git Worktree（或阻塞升级）。
 
 ---
 
