@@ -704,7 +704,12 @@ class TestHandoffClientAndMcp(unittest.TestCase):
             started = self.client.start_task(prompt="Cancel", cwd=str(self.root))
             try:
                 self.assertTrue(ready.wait(5))
+                self.assertIsNone(started["thread_id"])
+                active = HandoffQueueStore(self.root).status(None)["active_jobs"]
+                self.assertEqual(active[started["job_id"]]["thread_id"], "thread")
                 self.assertEqual(self.client.cancel_task(started["job_id"])["status"], "cancelled")
+                with self.assertRaisesRegex(RuntimeError, "missing"):
+                    self.client.handoff_queue.bind_thread(None, started["job_id"], "late")
                 interrupt.assert_not_called()
             finally:
                 release.set()

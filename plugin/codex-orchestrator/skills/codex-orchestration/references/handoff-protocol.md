@@ -13,9 +13,13 @@ Never merge these four protocols into a single generic template:
 
 ## 2. Immutable Brief vs Dispatch Receipt
 - A pre-dispatch `Task Brief` is an **immutable authorization snapshot** and must **not** fabricate a fake `job_id: pending` runtime ID.
-- After `codex_start_task` returns, record the real `job_id` and actual `thread_id` in a separate **Dispatch Receipt / task run record** (and in `Session Checkpoint` → `Active Work` if persisted).
-- Subsequent `Task Return` and `Escalation Report` messages reference the real runtime `job_id` and `thread_id`.
+- Record the actual `job_id` immediately in the **Dispatch Receipt**. A new thread initially has no ID. Fill it from active_jobs or the completion event once confirmed. Never reuse a placeholder.
+- A worker may use none for Codex IDs unavailable inside its turn. Planner correlates using the actual Dispatch Receipt and event.
 - Recommend naming async `agent_label` as `<task_id>-r<revision>-a<attempt>-<slug>` (e.g. `TASK-101-r1-a1-token-leeway`).
+
+- For DSH-capable Briefs use codex_start_task with handoff_callback=true, timeout_sec=4200, agent_label ending in -dsh and watcher --timeout 4500. Retain ordinary defaults otherwise.
+- Optional v1 extensions: orchestrator (antigravity), delegation_policy (auto, required or forbidden), remaining_rework (0..2). Legacy Antigravity Briefs default to antigravity, auto and 3 minus attempt. Read-only always precludes DSH. GPT retains child execution records. Planner tracks Codex only, including task outcome, remaining budget, verification and any unresolved decisions.
+- Keep status, errors, ownership violations, file:line, exit codes and Codex IDs in the 3500-character return. Use an authorized evidence path or retrievable Codex result reference for overflow, never an invented link. If the queue truncates, fetch codex_task_status(job_id).result.text while available. If critical evidence is missing, request it before acceptance.
 
 ## 3. `schema_version` Compatibility & Migration
 - Current version: `schema_version: 1`. Files lacking `schema_version` are treated as `schema_version: 0` (legacy).
@@ -52,9 +56,9 @@ Until fencing tokens / `lease_id` exist, automatic lease requeue is forbidden. M
 - Routine workflows must **never** clear unverified `delivered` events or `active_jobs`. Use `clear` (especially `--include-active`) only after verifying all queued items are handled or explicitly confirmed orphaned by the user/Planner.
 
 ## 5. Wait Timeout & Reconciliation SOP
-- If `codex_handoff.py wait` exits with `124` (default 1h timeout) or an error:
+- If `codex_handoff.py wait` exits with `124` (ordinary 3600s, DSH 4500s) or an error:
   1. Call `codex_handoff_queue(action="status", parent_conversation_id="<conv_id>")` and inspect `delivered_queue`, `pending_queue`, and `active_jobs`.
   2. Cross-check each active `job_id` via `codex_task_status(job_id)`:
      - Terminal job with `handoff_error`: verify directly from `task_status` result/error.
      - Still `running`: resume `wait`.
-     - `Unknown job_id` (server restarted leaving orphan `active_jobs`): verify workspace safety, finish any queued events, then clear orphan state and handle via Exception A (`BLOCKED`).
+     - `Unknown job_id` (server restarted leaving orphan `active_jobs`): enter BLOCKED. Ask GPT to confirm workspace safety and reconcile queued events. Retain unverified active records. Never redispatch on a missing parent ID.

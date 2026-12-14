@@ -5,47 +5,41 @@ depth: compact
 task_id: TASK-XXX
 revision: 1
 attempt: 1
+orchestrator: antigravity # optional v1 extension
+delegation_policy: auto # auto | required | forbidden (read-only)
+remaining_rework: 2 # shared across layers, at most 3 - attempt
 thread_id: none # authoritative thread_id for REUSE_THREAD (sequential same workstream/cwd/sandbox/worktree/model), or none for NEW_THREAD
 cwd: <absolute-path>
 sandbox: workspace-write
-base_commit: <git-head-sha-or-non-git>
-worktree_isolated: true
+base_commit: <git-head-sha-or-literal-non-git>
+worktree_isolated: false # true only for a dedicated Git worktree
 ```
 
-<!-- Immutable pre-dispatch authorization snapshot. Record real job_id & thread_id in the separate Dispatch Receipt after codex_start_task returns. -->
+<!-- Record job_id at dispatch and thread_id when available. Omit this comment from the prompt. -->
 
 # Task Brief (Compact)
 
 ## 1. Objective
-<Single, independently verifiable goal.>
+<One verifiable outcome>
 
-## 2. Scope (Target Module & Read-Only Context)
-- Target module / context: `<module-or-feature-area>`
-- Read-only references (optional): `<path/to/ref1>`
+## 2. Scope
+<Module and necessary read-only context>
 
-## 3. Ownership (Single Source of Truth)
-> **Thread Reuse Authorization Notice (Mandatory when `thread_id != none`)**: Previous task authorization is revoked. This Task Brief supersedes all previous task scopes and permissions in this thread. Only the current Ownership declaration authorizes file modifications.
+## 3. Ownership
+Previous task authorization is revoked. This Task Brief supersedes all previous task scopes and permissions in this thread. Only the current Ownership declaration authorizes file modifications.
 - Writable (Exclusive):
   - `<path/to/file1>`
   - `<path/to/test_file>`
-- Strictly Forbidden:
-  - Any path outside `Writable (Exclusive)`
-  - `.handoff/` (Planner-owned only)
-  - `<other explicit forbidden paths>`
+- Strictly Forbidden: .handoff/ and all other paths.
 
 ## 4. Constraints
-- Keep public interfaces backward-compatible; no unauthorized third-party dependencies.
-- Do NOT run `git commit`, `git push`, destructive cleanup, or deployment commands.
-- <Task-specific technical constraints.>
+Use dsh-orchestrator within Ownership. Keep child operations private to GPT. No commits, pushes, destructive cleanup, deployments or unapproved API changes.
 
 ## 5. Acceptance Criteria
-- <Observable functional / edge-case condition 1>
-- <Observable functional / edge-case condition 2>
-- Required verification command(s): `<exact test / lint / build command>`
+<Expected behavior and exact acceptance check>
 
 ## 6. Stop Conditions & Preflight Gate
-- **Preflight Gate (before editing any file)**: Verify target files exist, `base_commit` and assumptions hold, and task fits strictly within `Writable (Exclusive)`. If not, edit NOTHING and return `status: BLOCKED` + `Escalation Report`.
-- **Stop & Escalate immediately if**: solving requires out-of-ownership edits, public API/schema changes, high-risk irreversible actions, or an unresolvable environment blocker.
+Before editing, check cwd, sandbox, baseline, inputs and planned new paths. Return BLOCKED for conflicts, unmet required participation or decisions beyond scope.
 
 ## Response Contract
-Reply using `Task Return` (YAML header + 6 fixed sections, concise & evidence-first; `<= 3500` chars total including any attached `Escalation Report`).
+Return Task Return (YAML + six sections, including any escalation within 3500 characters). Only include task-level evidence.

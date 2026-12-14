@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 import stat
 import subprocess
@@ -77,6 +78,43 @@ def _file_fingerprint(path: Path) -> _FileFingerprint | None:
 def _git_root(cwd: str) -> str | None:
     probe = _run_git(cwd, ["rev-parse", "--show-toplevel"])
     return probe.stdout.rstrip("\n") if probe and probe.returncode == 0 else None
+
+
+def snapshot_non_git(cwd: str) -> dict[str, str]:
+    """Hash a deliberately scoped non-Git project. Never follow links or junctions."""
+    root = Path(cwd).resolve(strict=True)
+    if root == Path(root.anchor) or root == Path.home().resolve():
+        raise ValueError("Select a project directory for a non-Git audit.")
+    files: dict[str, str] = {}
+
+    def visit(directory: Path) -> None:
+        for path in directory.iterdir():
+            name = path.relative_to(root).as_posix()
+            info = path.lstat()
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                files[name] = "link:" + os.readlink(path)
+            elif stat.S_ISDIR(info.st_mode):
+                if path.name == ".git":
+                    raise ValueError("Nested Git repository. Select the intended project directory.")
+                visit(path)
+            elif stat.S_ISREG(info.st_mode):
+                with path.open("rb") as stream:
+                    files[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+            else:
+                raise ValueError(f"Unsupported project entry: {name}")
+
+    visit(root)
+    return files
+
+
+def non_git_delta(cwd: str, before: dict[str, str]) -> dict[str, Any]:
+    after = snapshot_non_git(cwd)
+    changes = [
+        {"path": name, "status": "A" if name not in before else "D" if name not in after else "M"}
+        for name in sorted(before.keys() | after.keys()) if before.get(name) != after.get(name)
+    ]
+    return {"is_git_repo": False, "changed_files": changes,
+            "diff_stat": f"Non-Git SHA-256 audit: {len(changes)} changed paths"}
 
 
 def _git_head(root: str) -> str | None:

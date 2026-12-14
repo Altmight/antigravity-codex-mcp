@@ -619,6 +619,64 @@ class TestPluginHandoff(unittest.TestCase):
         self.assertEqual(self._hook("pre-tool", {"toolCall": {"name": "codex_start_task", "args": {}}}),
                          {"decision": "allow"})
 
+    def test_dsh_timeout_routes_only_current_writable_briefs(self):
+        templates = PLUGIN / "skills" / "codex-orchestration" / "templates"
+        for depth in ("compact", "full"):
+            prompt = (templates / f"task-brief-{depth}.md").read_text(encoding="utf-8")
+            legacy = "\n".join(line for line in prompt.splitlines() if not line.startswith(
+                ("orchestrator:", "delegation_policy:", "remaining_rework:")
+            ))
+            for body, sandbox, expected in (
+                (prompt, "workspace-write", True),
+                (legacy, "workspace-write", True),
+                (prompt.replace("policy: auto", "policy: required"), "workspace-write", True),
+                (prompt.replace("policy: auto", "policy: forbidden"), "workspace-write", False),
+                (prompt.replace("sandbox: workspace-write", "sandbox: read-only"), "workspace-write", False),
+                (prompt, "read-only", False),
+                ("Discuss this example:\n" + prompt, "workspace-write", False),
+                ("GPT + DSH", "workspace-write", False),
+            ):
+                with self.subTest(depth=depth, sandbox=sandbox, expected=expected):
+                    args = {"prompt": body, "sandbox": sandbox, "agent_label": "task"}
+                    response = self._hook("pre-tool", {
+                        "conversationId": "parent",
+                        "toolCall": {"name": "codex_start_task", "args": args},
+                    })
+                    patch = response["overwrite"]
+                    self.assertEqual(patch["parent_conversation_id"], "parent")
+                    if expected:
+                        self.assertEqual(patch["timeout_sec"], 4200)
+                        self.assertTrue(patch["handoff_callback"])
+                        self.assertEqual(patch["agent_label"], "task-dsh")
+                    else:
+                        self.assertEqual(patch, {"parent_conversation_id": "parent"})
+
+        args = {"prompt": prompt, "timeout_sec": 5100, "parent_conversation_id": "original"}
+        payload = {"conversationId": "parent", "toolCall": {"name": "call_mcp_tool", "args": {
+            "ToolName": "codex_start_task", "Arguments": args,
+        }}}
+        updated = self._hook("pre-tool", payload)["overwrite"]["Arguments"]
+        self.assertEqual(updated, {**args, "handoff_callback": True, "agent_label": "codex-dsh"})
+        payload["toolCall"]["args"]["Arguments"] = updated
+        self.assertEqual(self._hook("pre-tool", payload), {"decision": "allow"})
+
+    def test_dsh_watcher_timeout_and_blocked_recovery(self):
+        self.store.register_active("parent", "plain", agent_label="regular")
+        stop = {"terminationReason": "NO_TOOL_CALL", "conversationId": "parent",
+                "fullyIdle": True, "continuationActive": False}
+        self.assertNotIn("4500", self._hook("stop", stop)["reason"])
+        self.store.register_active("parent", "child", agent_label="task-dsh")
+        self.assertIn("4500", self._hook("stop", stop)["reason"])
+        self._run(CLI, "wait", "--conversation", "parent", "--timeout", "0", exit_code=124)
+        self.assertEqual(set(self.store.status("parent")["active_jobs"]), {"plain", "child"})
+        summary = "BLOCKED user decision required, ownership locked, remaining_rework=0"
+        self.store.enqueue_completion("parent", job_id="child", status="completed", summary=summary)
+        self.assertIn(summary, self._hook("stop", stop)["reason"])
+        state = self.store.status("parent")
+        self.assertEqual(set(state["active_jobs"]), {"plain"})
+        self.assertEqual(state["delivered_queue"][0]["summary"], summary)
+        self.assertNotIn("4500", self._hook("stop", stop)["reason"])
+
     def test_stop_delivers_cards_in_completion_order_and_suggests_ack(self):
         late = self._complete("late", 400)
         early = self.store.enqueue_completion(

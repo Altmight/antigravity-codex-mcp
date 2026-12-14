@@ -12,6 +12,20 @@ def _nonempty(value):
     return bool(value.strip()) if isinstance(value, str) else bool(value)
 
 
+def _dsh_capable(args):
+    """Recognize the leading flat v1 Brief emitted by the bundled templates."""
+    prompt = args.get("prompt")
+    if not isinstance(prompt, str) or args.get("sandbox") == "read-only":
+        return False
+    from codex_handoff import load_handoff_queue
+    store_type, _ = load_handoff_queue()
+    fields = store_type.leading_brief(prompt)
+    return (
+        fields.get("sandbox") == "workspace-write"
+        and fields.get("delegation_policy", "auto") in {"auto", "required"}
+    )
+
+
 def _pre_tool(payload):
     allow = {"decision": "allow"}
     conversation = payload.get("conversationId")
@@ -20,14 +34,25 @@ def _pre_tool(payload):
 
     tool_call = payload.get("toolCall", {})
     name, args = tool_call.get("name", ""), tool_call.get("args", {})
-    if name == "call_mcp_tool" and args.get("ToolName") == "codex_start_task":
-        arguments = args.get("Arguments", {})
-        if not _nonempty(arguments.get("parent_conversation_id")):
-            updated_args = {**arguments, "parent_conversation_id": conversation}
-            return {**allow, "overwrite": {"Arguments": updated_args}}
-    elif name.endswith("codex_start_task") and not _nonempty(args.get("parent_conversation_id")):
-        return {**allow, "overwrite": {"parent_conversation_id": conversation}}
-    return allow
+    wrapped = name == "call_mcp_tool" and args.get("ToolName") == "codex_start_task"
+    if not wrapped and not name.endswith("codex_start_task"):
+        return allow
+    arguments = args.get("Arguments", {}) if wrapped else args
+    updates = {}
+    if not _nonempty(arguments.get("parent_conversation_id")):
+        updates["parent_conversation_id"] = conversation
+    if _dsh_capable(arguments):
+        if arguments.get("timeout_sec") is None:
+            updates["timeout_sec"] = 4200
+        if arguments.get("handoff_callback") is None:
+            updates["handoff_callback"] = True
+        label = arguments.get("agent_label") or "codex"
+        if not label.endswith("-dsh"):
+            updates["agent_label"] = label + "-dsh"
+    if not updates:
+        return allow
+    overwrite = {"Arguments": {**arguments, **updates}} if wrapped else updates
+    return {**allow, "overwrite": overwrite}
 
 
 def _quote(argument):
@@ -68,7 +93,12 @@ def _stop(payload):
             }
     elif status["active_count"] > 0 and payload.get("fullyIdle") is True and payload.get("continuationActive") is False:
         jobs = ", ".join(status["active_jobs"])
-        wait = _cli_command(SCRIPT_PATH, "wait", conversation)
+        has_dsh = any(
+            (job.get("agent_label") or "").endswith("-dsh")
+            for job in status["active_jobs"].values()
+        )
+        options = ("--timeout", "4500") if has_dsh else ()
+        wait = _cli_command(SCRIPT_PATH, "wait", conversation, *options)
         return {
             "decision": "continue",
             "reason": (

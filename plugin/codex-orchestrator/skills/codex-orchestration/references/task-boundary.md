@@ -4,9 +4,12 @@
 
 | Category | Owner | Rules |
 | :--- | :--- | :--- |
-| Multi-file feature implementation, core business/algorithm/concurrency logic, comprehensive tests, large refactoring | **Codex** (`workspace-write`) | Planner writes `Task Brief`, assigns exclusive file ownership, verifies delivery before acceptance. |
+| Explicit Antigravity + DSH collaboration without GPT | **Antigravity** | Load `dsh-direct`. Bypass all Codex dispatch, queue and callback steps. |
+| Independent implementation, core algorithms/concurrency, comprehensive tests, large refactoring | **Codex** (`workspace-write`) | Planner writes `Task Brief`, assigns exclusive file ownership, verifies delivery before acceptance. |
 | Independent code review, architecture second opinion, root-cause cross-check | **Codex** (`read-only`) | Always use a **fresh thread** (`thread_id: none`) for independent reviewers; never feed implementer's self-summary as ground truth. |
-| Trivial 1–2 file edits, small config tweaks, or work needing Antigravity-only runtime tools (Browser, IDE Debug, external DB/K8s/MCP) | **Antigravity Executor** | Execute directly without unnecessary delegation overhead, while respecting active Codex file ownership. |
+| Trivial local edits, small config tweaks, or work needing Antigravity-only runtime tools (Browser, IDE Debug, external DB/K8s/MCP) | **Antigravity Executor** | Execute directly without unnecessary delegation overhead, while respecting active Codex file ownership. |
+
+Choose by coupling, risk, context cost and testability. File count alone never decides. For delegated work Codex owns technical decomposition and integration, Antigravity owns final acceptance. Restrict DSH to a subset of current Ownership. Parallel writers require separate authorized worktrees, otherwise serialize. A read-only Codex sandbox does not constrain external DSH. Never delegate read-only work to DSH.
 
 ## 2. Two-Layer Permission Isolation
 
@@ -19,10 +22,14 @@ Prompt constraints alone are soft guardrails. Enforce both layers:
 
 ## 3. Clean Worktree Default & Dirty Workspace Rule (v1 Policy A)
 
-1. **Write tasks require a clean Git worktree by default** (`git status --porcelain -uall` is empty).
+1. **Git write tasks require a clean worktree by default** (`git status --porcelain -uall` is empty).
 2. **If the target worktree has uncommitted changes**:
    - **Default required action**: Create an isolated **Git Worktree** (`git worktree add ...`) for the Codex write task (`worktree_isolated: true`).
    - Do not rely on dirty-worktree overlap attribution in v1; if `git_audit` detects any overlap between `initial_dirty_files` and task changes (`preexisting_dirty_overlap`), treat attribution as compromised and audit manually before acceptance.
+
+### Non-Git projects
+
+Use a narrowly scoped project cwd, `base_commit: non-git` and `worktree_isolated: false`. Serialize writes. Capture a file baseline before changes, preserve unrelated files, then compare additions, edits and deletions with Ownership. The Codex client computes SHA-256 snapshots for writable non-git Briefs. Treat an incomplete baseline, inaccessible files or uncertain writer exit as BLOCKED. Never initialize Git just for dispatch.
 
 ## 4. Ownership Reclamation & Thread Boundary Hard Rules
 
@@ -32,7 +39,7 @@ Prompt constraints alone are soft guardrails. Enforce both layers:
   - **Cancellation is NOT ownership release.** Unless the runtime provides reliable proof that the old worker has fully terminated, **never take over writing in the same worktree**—open a fresh Git worktree instead. Do not treat a `cancelled` return value or brief file-inactivity observation as proof of safety.
 - **Thread boundary invariant & Worktree separation (P0 Hard Rule)**:
   - Resuming a `thread_id` preserves the thread's original `cwd`, `sandbox`, and session model configuration.
-  - **Thread isolation NEVER replaces Git Worktree isolation**: two Codex tasks writing to the same worktree conflict even on distinct `thread_id`s.
+  - The client rejects unknown or mismatched directory and sandbox metadata before turn/start. **Thread isolation NEVER replaces Git Worktree isolation**: two Codex tasks writing to the same worktree conflict even on distinct `thread_id`s.
   - Same-worktree write conflicts or unconfirmed termination of a prior worker are **hard blocks (`BLOCKED` / Escalation)**, never solved by merely spawning a fresh thread.
 
 ## 5. Codex Thread Lifecycle & Reuse (V1.1)

@@ -36,5 +36,6 @@ job_id: <job-id-or-none>
 - **Explicit Approval Required**: <Exact authorization or choice requested>
 
 ## 7. Current Workspace Safety State
+- Can this scope be reassigned safely? `Yes / No / Unknown`. Give only the task-level reason and next action.
 - Modified by this attempt: `No (clean)` | `Yes (<paths>)`
 - Baseline tests passing: `Yes` | `No` | `Not run` | Rollback needed: `No` | `Yes (<how>)`

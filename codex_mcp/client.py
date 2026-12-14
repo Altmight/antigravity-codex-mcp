@@ -23,7 +23,7 @@ import uuid
 
 from codex_mcp.__version__ import __version__
 from codex_mcp.discovery import find_codex_exe, read_codex_defaults
-from codex_mcp.git_audit import compute_git_delta, get_git_status_map
+from codex_mcp.git_audit import compute_git_delta, get_git_status_map, non_git_delta, snapshot_non_git
 from codex_mcp.handoff_queue import HandoffQueueStore
 from codex_mcp.telemetry import TelemetryStore, _normalize_token_usage
 
@@ -56,6 +56,40 @@ def _resolve_timeout(explicit: float | None, fallback: float) -> float:
     return fallback
 
 
+def _check_thread_boundary(meta: dict[str, Any], cwd: str, sandbox: str) -> None:
+    """A turn inherits the original thread's directory and permissions."""
+    modes = {"readOnly": "read-only", "workspaceWrite": "workspace-write"}
+    actual = meta.get("sandbox")
+    if not isinstance(actual, str) or modes.get(actual, actual) != sandbox:
+        raise RuntimeError("Thread sandbox mismatch or unknown. Use a new thread with the requested sandbox.")
+    original = meta.get("cwd")
+    if not isinstance(original, str) or not os.path.isabs(original):
+        raise RuntimeError("Thread cwd is unknown. Use a new thread with an explicit cwd.")
+    try:
+        matches = os.path.samefile(original, cwd)
+    except OSError:
+        matches = False
+    if not matches:
+        raise RuntimeError("Thread cwd mismatch or unavailable. Use a new thread in the requested directory.")
+
+
+def _task_brief(prompt: str, cwd: str, sandbox: str) -> dict[str, str]:
+    brief = HandoffQueueStore.leading_brief(prompt)
+    if not brief:
+        return {}
+    if brief.get("sandbox") != sandbox:
+        raise ValueError("Task Brief sandbox conflicts with the requested sandbox.")
+    directory = brief.get("cwd", "")
+    if not os.path.isabs(directory) or not os.path.isdir(directory) or not os.path.samefile(directory, cwd):
+        raise ValueError("Task Brief cwd is missing or conflicts with the requested directory.")
+    policy = brief.get("delegation_policy", "auto")
+    if policy not in ("auto", "required", "forbidden"):
+        raise ValueError("Unsupported delegation_policy.")
+    if sandbox == "read-only" and policy == "required":
+        raise ValueError("BLOCKED: read-only Task Brief conflicts with required delegation.")
+    return brief
+
+
 class _PendingRequest:
     def __init__(self) -> None:
         self.event = threading.Event()
@@ -80,6 +114,7 @@ class CodexAppServerClient:
         self._threads: dict[str, dict[str, Any]] = {}
         self._thread_locks: dict[str, threading.Lock] = {}
         self._thread_lock_users: dict[str, int] = {}
+        self._non_git_writers: set[Path] = set()
         self._stderr_tail: deque[str] = deque(maxlen=60)
         self._stderr_thread: threading.Thread | None = None
         self._jobs: dict[str, dict[str, Any]] = {}
@@ -442,6 +477,22 @@ class CodexAppServerClient:
                     if thread_id not in self._threads:
                         self._thread_locks.pop(thread_id, None)
 
+    @contextmanager
+    def _non_git_scope(self, cwd: str, enabled: bool) -> Iterator[None]:
+        if not enabled:
+            yield
+            return
+        root = Path(cwd).resolve(strict=True)
+        with self._state_lock:
+            if any(root.is_relative_to(p) or p.is_relative_to(root) for p in self._non_git_writers):
+                raise RuntimeError("BLOCKED: overlapping non-Git write task is still active.")
+            self._non_git_writers.add(root)
+        try:
+            yield
+        finally:
+            with self._state_lock:
+                self._non_git_writers.remove(root)
+
     def _clear_threads_locked(self) -> None:
         self._threads.clear()
         for thread_id in self._thread_locks.keys() - self._thread_lock_users.keys():
@@ -460,6 +511,7 @@ class CodexAppServerClient:
             with self._state_lock:
                 tracked = self._threads.get(thread_id)
             if tracked is not None:
+                _check_thread_boundary(tracked, cwd, sandbox)
                 return thread_id, dict(tracked)
             try:
                 resumed = self._request("thread/resume", {"threadId": thread_id}, timeout_sec=15.0)
@@ -468,12 +520,13 @@ class CodexAppServerClient:
                     "model": resumed.get("model"),
                     "reasoning_effort": resumed.get("reasoningEffort"),
                     "model_provider": resumed.get("modelProvider"),
-                    "sandbox": (resumed.get("sandbox") or {}).get("type") or sandbox,
-                    "cwd": resumed.get("cwd") or cwd,
+                    "sandbox": (resumed.get("sandbox") or {}).get("type"),
+                    "cwd": resumed.get("cwd"),
                     "created_at": time.time(),
                     "last_used": time.time(),
                     "turn_count": 0,
                 }
+                _check_thread_boundary(meta, cwd, sandbox)
                 with self._state_lock:
                     self._threads[thread_id] = meta
                 return thread_id, dict(meta)
@@ -503,12 +556,13 @@ class CodexAppServerClient:
             "model": started.get("model"),
             "reasoning_effort": started.get("reasoningEffort"),
             "model_provider": started.get("modelProvider"),
-            "sandbox": (started.get("sandbox") or {}).get("type") or sandbox,
-            "cwd": started.get("cwd") or cwd,
+            "sandbox": (started.get("sandbox") or {}).get("type"),
+            "cwd": started.get("cwd"),
             "created_at": time.time(),
             "last_used": time.time(),
             "turn_count": 0,
         }
+        _check_thread_boundary(meta, cwd, sandbox)
         with self._state_lock:
             self._threads[new_tid] = meta
         return new_tid, dict(meta)
@@ -803,8 +857,15 @@ class CodexAppServerClient:
                 milestone_cb(kind, label)
 
         try:
-            with self._thread_turn_lock(thread_id):
+            brief = _task_brief(prompt, cwd, sandbox)
+            non_git = brief.get("base_commit") == "non-git" and sandbox == "workspace-write"
+            with self._thread_turn_lock(thread_id), self._non_git_scope(cwd, non_git):
                 before_map = get_git_status_map(cwd)
+                baseline = None
+                if non_git:
+                    if before_map is not None:
+                        raise ValueError("Task Brief specifies non-git for a Git working directory.")
+                    baseline = snapshot_non_git(cwd)
                 result = self._execute_turn(
                     prompt=prompt,
                     cwd=cwd,
@@ -816,7 +877,10 @@ class CodexAppServerClient:
                     progress_cb=_combined_progress,
                     milestone_cb=_combined_milestone,
                 )
-                result.update(compute_git_delta(cwd, before_map))
+                if baseline is not None:
+                    result.update(non_git_delta(cwd, baseline))
+                else:
+                    result.update(compute_git_delta(cwd, before_map))
             self.telemetry.finish_call(
                 call_id,
                 status="completed",
@@ -912,6 +976,8 @@ class CodexAppServerClient:
                     job["turn_id"] = turn_id
                 else:
                     interrupt = False
+                    if handoff_callback and turn_id is None:
+                        self.handoff_queue.bind_thread(parent_conversation_id, job_id, tid)
                     job["thread_id"] = tid
                     if turn_id:
                         job["turn_id"] = turn_id

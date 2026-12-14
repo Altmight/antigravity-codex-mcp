@@ -17,7 +17,7 @@
 ## 2. Independent Read-Only Reviewer Policy
 
 To avoid implementers rubber-stamping their own changes:
-- **Standard tasks (`Compact` / low risk)**: Codex Self-Audit + Planner full Git & local test verification.
+- **Standard tasks (`Compact` / low risk)**: GPT checks integration. Planner audits the actual changes and runs the agreed acceptance checks. Recheck module tests when evidence is missing, stale or suspect.
 - **Complex or high-risk tasks** (security, auth, concurrency, public API, schema migrations, core state machines):
   - Dispatch a **fresh-thread (`thread_id: none`) `sandbox="read-only"` Reviewer**.
   - Provide only the objective, constraints, and real `git diff` / source file paths—do **not** feed the implementer's self-summary as ground truth.
@@ -25,12 +25,14 @@ To avoid implementers rubber-stamping their own changes:
 
 ## 3. Full Git Verification Checklist (Planner `VERIFIED` Gate)
 
+For non-Git projects use the file baseline in task-boundary.md and perform the same ownership and acceptance checks. For Git projects follow the full checklist below.
+
 Never rely solely on `changed_files` or `diff_stat` alone. At `VERIFIED`, independently check:
 1. **Commit drift**: Compare `base_commit` against current `git rev-parse HEAD` (catches unauthorized clean-to-clean commits).
 2. **Full working tree**: Inspect `git status --porcelain -uall` (catches untracked files, staged edits, and rename source paths).
 3. **Staged + unstaged diffs**: Inspect both `git diff` and `git diff --cached` (plus inspect any modified files `> 2 MiB` and any `preexisting_dirty_overlap` warnings).
 4. **Ownership compliance**: Confirm zero out-of-scope edits (and zero changes under `.handoff/`).
-5. **Objective verification**: Execute required local test/lint/build commands and record exact exit codes.
+5. **Objective verification**: Execute the agreed acceptance commands and record exact exit codes.
 
 ## 4. Model & Reasoning Provenance Reporting
 

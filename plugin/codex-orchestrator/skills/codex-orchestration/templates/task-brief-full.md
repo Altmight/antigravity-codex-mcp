@@ -5,14 +5,17 @@ depth: full
 task_id: TASK-XXX
 revision: 1
 attempt: 1
+orchestrator: antigravity # optional v1 extension
+delegation_policy: auto # auto | required | forbidden (read-only)
+remaining_rework: 2 # shared across layers, at most 3 - attempt
 thread_id: none # authoritative thread_id for REUSE_THREAD (sequential same workstream/cwd/sandbox/worktree/model), or none for NEW_THREAD
 cwd: <absolute-path>
 sandbox: workspace-write
-base_commit: <git-head-sha-or-non-git>
-worktree_isolated: true
+base_commit: <git-head-sha-or-literal-non-git>
+worktree_isolated: false # true only for a dedicated Git worktree
 ```
 
-<!-- Immutable pre-dispatch authorization snapshot. Record real job_id & thread_id in the separate Dispatch Receipt after codex_start_task returns. -->
+<!-- Record job_id at dispatch and thread_id when available. Omit this comment from the prompt. -->
 
 # Task Brief (Full)
 
@@ -33,6 +36,7 @@ worktree_isolated: true
   - `<shared configs / public contracts / parallel agents' files>`
 
 ## 4. Constraints
+- Use dsh-orchestrator within Ownership. Keep child operations private to GPT. Return task evidence and decisions to Antigravity. If required participation is impossible, return BLOCKED.
 - <API / schema compatibility, dependency, security, and side-effect limits (no git commit/push/deploy).>
 
 ## 5. Acceptance Criteria
@@ -40,7 +44,7 @@ worktree_isolated: true
 - Required verification command(s): `<cmd1>`; `<cmd2>`
 
 ## 6. Stop Conditions & Preflight Gate
-- **Preflight Gate (before editing any file)**: Confirm target files, assumptions, and dependencies fit strictly within `Writable (Exclusive)`. If not, edit NOTHING and return `status: BLOCKED` + `Escalation Report`.
+- **Preflight Gate (before editing any file)**: Confirm existing inputs, allowed new paths, assumptions, and dependencies fit strictly within `Writable (Exclusive)`. If not, edit NOTHING and return `status: BLOCKED` + `Escalation Report`.
 - **Stop & Escalate immediately if**: public API/DB schema/out-of-ownership edits are needed without prior authorization, a high-risk/irreversible action is required, or repeated failures indicate an architectural flaw.
 
 ---

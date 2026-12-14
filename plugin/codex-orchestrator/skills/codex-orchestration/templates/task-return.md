@@ -4,15 +4,16 @@ protocol: task-return
 task_id: TASK-XXX
 revision: 1
 attempt: 1
-thread_id: <thread-id>
+remaining_rework: <0..2> # after all downstream corrections
+thread_id: <thread-id-or-none>
 job_id: <job-id-or-none>
 execution:
   requested_model: <model-or-default>
   reported_model: <actual-model-or-unknown>
-  model_provenance: execution_metadata # execution_metadata | dispatch_request | fallback_default | unknown
+  model_provenance: unknown # execution_metadata | dispatch_request | fallback_default | unknown
   requested_reasoning_effort: <effort-or-default>
   reported_reasoning_effort: <actual-effort-or-unknown>
-  reasoning_provenance: execution_metadata # execution_metadata | dispatch_request | fallback_default | unknown
+  reasoning_provenance: unknown # execution_metadata | dispatch_request | fallback_default | unknown
 ```
 
 # Task Return
@@ -31,7 +32,8 @@ execution:
 ## 4. Verification Evidence
 - `<exact command>` -> exit `<code>`, `<key metrics: e.g. 18 passed, 0 failed>`
 - Not executed: `<command + reason, or "None">`
-- Sub-delegation evidence (`dsh-baton`/subagents): `<session_id, file:line, exit codes, or "N/A">`
+- Give task-level evidence, including key file:line locations, failed checks and unresolved issues. Keep child execution records with GPT.
+- Overflow: `<authorized task evidence path or Codex result reference>`. Keep blockers and failures inline.
 
 ## 5. Risks & Residual Issues
 - <Known limitation, edge case, potential side effect, or "None">

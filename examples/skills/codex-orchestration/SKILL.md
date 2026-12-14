@@ -27,4 +27,4 @@ description: Playbook for Antigravity Orchestrator (Planner & Executor) governin
 - 耗时 >2 分钟、高推理或可能触发 `dsh-baton` 的任务一律使用 `codex_start_task(handoff_callback=True)`，随即挂起后台 `codex_handoff.py wait --conversation "<parent_conversation_id>"` 零轮询休眠（严禁循环轮询 `codex_task_status`）。
 - 所有队列操作（`status` / `wait` / `next` / `ack` / `requeue` / `clear`）必须显式传入 `parent_conversation_id`。
 - 仅当可靠确认旧消费者已终止或放弃时才允许按精确 `event_id` 手动 `requeue`（`delivered -> pending`）；日常流程严禁清理 `delivered` 与 `active_jobs`。
-- 若任务已整体委派给启用 `dsh-orchestrator` 的 Codex，Antigravity 不重复调用 `dsh-baton`，并要求 Codex 在 `Task Return` 中保真回传子任务证据。
+- 用户在 Antigravity 要求“你和 DSH 一起做”时调用 `dsh-direct`，跳过 Codex 流程。三方协作只交给 GPT 调度 DSH，Antigravity 只核对任务结果与验收证据。

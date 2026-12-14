@@ -352,7 +352,7 @@ class TestAppServerClient(unittest.TestCase):
         snapshots = []
         def request(method, params, *, timeout_sec):
             if method == "thread/start":
-                return {"thread": {"id": "th-1"}}
+                return {"thread": {"id": "th-1"}, "cwd": params["cwd"], "sandbox": {"type": "readOnly"}}
             self.assertEqual(method, "turn/start")
             events = self.client._thread_queues["th-1"]
             for kind in ("commandExecution", "fileChange", "reasoning", "mcpToolCall", "plan", "agentMessage"):

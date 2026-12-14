@@ -31,7 +31,8 @@ related_tasks:
 - `[VERIFIED]` `TASK-001` (`ACCEPTED`, `commit:<sha>`, `thread:<id>`, `workstream:<slug>`, `worktree:<path>`, `cwd:<path>`, `sandbox:<mode>`, `model:<model>/<effort>`): <deliverable + test evidence>
 
 ## 4. Active Work
-- `[OBSERVED]` `TASK-002` (`rev:1`, `attempt:1`, `thread:<id>`, `job:<id>`, `event:<id-or-none>`, `worktree:<path>`, `ownership:<paths>`): <status>
+- `[OBSERVED]` `TASK-002` (`rev:1`, `attempt:1`, `thread:<id>`, `job:<id>`, `event:<id-or-none>`, `worktree:<path>`, `ownership:<paths>`, `remaining_rework:<0..2>`): <status>
+  - Next action: <decision needed or resume through Codex>. Keep ownership locked until Codex confirms it is safe to resume.
 
 ## 5. Key Decisions
 - `[ACCEPTED]` `DEC-001`: <Decision + rationale> *(Tier 2: full log in `.handoff/decisions.md`)*

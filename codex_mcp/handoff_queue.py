@@ -351,6 +351,41 @@ class HandoffQueueStore:
     def __init__(self, root: Path | None = None) -> None:
         self.root = _resolve_root(root)
 
+    @staticmethod
+    def leading_brief(prompt: str) -> dict[str, str]:
+        """Read only the flat v1 header shared by the dispatch hook and client."""
+        if not isinstance(prompt, str):
+            return {}
+        header = re.match(r"\s*```yaml\s*\n(.*?)\n```", prompt, re.DOTALL)
+        if not header:
+            return {}
+        fields = {}
+        for line in header.group(1).splitlines():
+            key, sep, value = line.partition(":")
+            if sep and not line.lstrip().startswith("#"):
+                key = key.strip()
+                if key in fields:
+                    return {}
+                value = value.strip()
+                if value.startswith(("'", '"')) and value[0] in value[1:]:
+                    fields[key] = value[1:value.rindex(value[0])]
+                else:
+                    fields[key] = re.split(r"\s+#", value, maxsplit=1)[0].strip()
+        if (fields.get("protocol") != "task-brief" or fields.get("schema_version") != "1"
+                or fields.get("orchestrator", "antigravity") != "antigravity"):
+            return {}
+        return fields
+
+    def bind_thread(self, conversation_id: Any, job_id: str, thread_id: str) -> None:
+        """Publish the actual thread before turn/start, without resurrecting cancelled jobs."""
+        with self._transaction(conversation_id) as (state, save):
+            job = state["active_jobs"].get(job_id)
+            if not job or job.get("thread_id") not in (None, thread_id):
+                raise RuntimeError("Handoff job missing or bound to another thread.")
+            if job.get("thread_id") is None:
+                job["thread_id"] = thread_id
+                save()
+
     @contextlib.contextmanager
     def _transaction(
         self, conversation_id: Any
