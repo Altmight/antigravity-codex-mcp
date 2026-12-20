@@ -2,6 +2,10 @@
 
 # Antigravity Codex MCP (`antigravity-codex-mcp`)
 
+**[COP 项目主页](https://github.com/Altmight/cop) · [完整协作工作流](https://github.com/Altmight/cop/blob/main/docs/workflow.md)**
+
+本仓库维护 Antigravity 与 Codex 的连接和交付队列。使用 COP 时，请按项目主页的命令选择协作模式，并在安装前核对[运行时依赖](https://github.com/Altmight/cop/blob/main/docs/deployment.md)。
+
 **让 Google Antigravity（尤其是 Orchestrator 编排模式）无缝调度本机官方 OpenAI Codex，内置右侧 Frosted Graphite 监控面板、3D 旋转连线粒子球与中英文实时切换**
 
 **简体中文** · [English](./README.en.md)
